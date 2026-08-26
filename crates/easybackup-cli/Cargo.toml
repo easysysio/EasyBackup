@@ -1,0 +1,23 @@
+[package]
+name = "easybackup-cli"
+description = "Command line client for EasyBackup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "easybackup"
+path = "src/main.rs"
+
+[dependencies]
+easybackup-core.workspace = true
+
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,129 @@
+# The EasyBackup protocol
+
+Version 1.
+
+Clients talk to the server over plain HTTP with JSON bodies, except for chunk
+contents, which are sent as raw bytes. Everything is idempotent apart from
+creating and deleting snapshots, so a client that loses its connection can retry
+without thinking hard.
+
+## Authentication
+
+Every endpoint except `GET /v1/info` requires a bearer token when the server was
+started with one:
+
+```
+Authorization: Bearer <token>
+```
+
+A missing or unrecognised token returns `401` with `{"error": "..."}`. Tokens are
+not scoped: any valid token can act on any repository.
+
+## Names and addresses
+
+- **Chunk address** — 64 lowercase hex characters: the BLAKE3 hash of the chunk
+  contents. The server verifies uploads against their address and rejects
+  mismatches with `400`.
+- **Repository name** — 1–64 characters from `A-Za-z0-9._-`, not starting with
+  `.`. Repositories are created implicitly by the first snapshot stored in them.
+- **Snapshot id** — assigned by the server, `YYYYMMDDTHHMMSSZ-<10 hex digits>`.
+  Clients must treat it as opaque and never construct one.
+
+## Endpoints
+
+| Method | Path | Body | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/v1/info` | — | `ServerInfo`; unauthenticated |
+| `GET` | `/v1/repos` | — | `RepoInfo[]` |
+| `GET` | `/v1/stats` | — | `ServerStats` |
+| `POST` | `/v1/repos/{repo}/chunks/missing` | `{"hashes": [...]}` | `{"missing": [...]}` |
+| `PUT` | `/v1/chunks/{hash}` | raw chunk bytes | `201` stored, `200` already present |
+| `GET` | `/v1/chunks/{hash}` | — | raw chunk bytes |
+| `GET` | `/v1/snapshots` | — | `SnapshotSummary[]`, newest first, all repositories |
+| `POST` | `/v1/repos/{repo}/snapshots` | `Snapshot` | `201` with the stored `SnapshotSummary` |
+| `GET` | `/v1/repos/{repo}/snapshots` | — | `SnapshotSummary[]`, newest first |
+| `GET` | `/v1/repos/{repo}/snapshots/{id}` | — | `Snapshot` |
+| `DELETE` | `/v1/repos/{repo}/snapshots/{id}` | — | `204` |
+| `POST` | `/v1/maintenance/gc` | — | `GcReport` |
+
+At most 10 000 hashes may be asked about in one `chunks/missing` call. Chunk
+uploads are limited to the server's `max_chunk_bytes` (8 MiB by default, reported
+by `/v1/info`); manifests to 256 MiB.
+
+Failures always carry `{"error": "<human readable>"}`.
+
+## Backing up
+
+1. `GET /v1/info`, and refuse to continue if `protocol` is not the version the
+   client speaks.
+2. Walk the source tree. For each file, split it into chunks and hash each one.
+3. Collect hashes into batches, `POST .../chunks/missing`, and `PUT` only the
+   chunks the server names. Remember which hashes the server has confirmed so
+   the same chunk is never asked about twice in one run.
+4. `POST .../snapshots` with the manifest. The server assigns the id, so send
+   `"id": ""`.
+
+Chunks may be uploaded long before the manifest that references them. Garbage
+collection spares any chunk written in the last hour, so an upload that is still
+in progress is safe.
+
+## Restoring
+
+1. `GET .../snapshots/{id}` for the manifest.
+2. Create directories in path order, then write files, then apply metadata.
+3. For each file, `GET /v1/chunks/{hash}` in order and concatenate. **Verify each
+   chunk against the address you asked for** before writing it.
+4. **Validate every manifest path** before touching the filesystem: reject
+   absolute paths, `..`, empty segments, and anything that would resolve outside
+   the restore target. The manifest is data from the server, not a trusted
+   instruction.
+
+## Chunking
+
+Boundaries are chosen by content, not offset, so an insertion near the start of a
+file does not rewrite the chunks after it.
+
+- Rolling hash: gear hash over a 256-entry table, `h = (h << 1) + gear[byte]`.
+- Two masks, FastCDC style: a stricter mask before the average size, a looser one
+  after it.
+- Defaults: 128 KiB minimum, 1 MiB average, 4 MiB maximum.
+
+The chunker is an implementation detail of the client — a client is free to
+choose any boundaries at all, since chunks are addressed by content. Matching
+these defaults simply means better deduplication against other EasyBackup
+clients.
+
+## Manifest schema
+
+```jsonc
+{
+  "id": "20260826T195933Z-24a77c3262",  // assigned by the server
+  "repo": "laptop",
+  "hostname": "workstation.lan",
+  "root": "/home/me/documents",          // where the backup was taken from
+  "created_at": "2026-08-26T19:59:33.412Z",
+  "tags": ["daily"],
+  "protocol": 1,
+  "entries": [
+    {
+      "path": "reports/q3.pdf",  // relative to root, always '/' separated
+      "kind": "file",            // "file" | "dir" | "symlink"
+      "size": 148213,
+      "mode": 420,               // Unix permission bits; absent on Windows
+      "mtime": 1756238373,       // seconds since the Unix epoch
+      "chunks": ["<hash>", "…"], // in order; files only
+      "target": null             // link target; symlinks only
+    }
+  ],
+  "stats": {
+    "files": 1204, "dirs": 96, "symlinks": 3,
+    "total_bytes": 4402341888,
+    "chunks": 4820, "unique_chunks": 4102,
+    "uploaded_bytes": 124487680
+  }
+}
+```
+
+Unknown fields are ignored, and missing optional fields fall back to their
+defaults, so a newer client can add information without breaking an older
+server's ability to store and return the manifest.

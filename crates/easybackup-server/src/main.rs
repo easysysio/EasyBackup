@@ -1,0 +1,162 @@
+//! The EasyBackup server: one process, one data directory, no database.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use tower_http::trace::TraceLayer;
+
+use easybackup_server::api::{self, AppState};
+use easybackup_server::auth::{self, Auth};
+use easybackup_server::store::Store;
+
+const DEFAULT_MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "easybackup-server",
+    version,
+    about = "Central storage server for EasyBackup clients",
+    long_about = "Stores deduplicated file chunks and snapshot manifests for EasyBackup \
+                  clients. All state lives in the data directory, so backing up the server \
+                  itself is a matter of copying that directory."
+)]
+struct Args {
+    /// Directory holding chunks and manifests.
+    #[arg(long, env = "EASYBACKUP_DATA", default_value = "./easybackup-data")]
+    data: PathBuf,
+
+    /// Address to listen on.
+    #[arg(long, env = "EASYBACKUP_LISTEN", default_value = "0.0.0.0:8787")]
+    listen: SocketAddr,
+
+    /// Access token clients must present. Repeat for several tokens.
+    #[arg(long = "token", env = "EASYBACKUP_TOKENS", value_delimiter = ',')]
+    tokens: Vec<String>,
+
+    /// File of access tokens, one per line; `#` starts a comment.
+    #[arg(long, env = "EASYBACKUP_TOKEN_FILE")]
+    token_file: Option<PathBuf>,
+
+    /// Serve without any authentication. Only sensible on a trusted network.
+    #[arg(long)]
+    allow_anonymous: bool,
+
+    /// Largest chunk the server will accept, in bytes.
+    #[arg(long, env = "EASYBACKUP_MAX_CHUNK_BYTES", default_value_t = DEFAULT_MAX_CHUNK_BYTES)]
+    max_chunk_bytes: usize,
+
+    /// Print a freshly generated access token and exit.
+    #[arg(long)]
+    new_token: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+
+    if args.new_token {
+        println!("{}", auth::generate_token().context("could not generate a token")?);
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "easybackup_server=info,tower_http=info".into()),
+        )
+        .init();
+
+    let tokens = collect_tokens(&args)?;
+    if tokens.is_empty() && !args.allow_anonymous {
+        anyhow::bail!(
+            "no access tokens configured.\n\
+             Generate one with `easybackup-server --new-token` and pass it with --token, \
+             or start with --allow-anonymous if this server is only reachable from a \
+             trusted network."
+        );
+    }
+    if tokens.is_empty() {
+        tracing::warn!(
+            "running without authentication: anyone who can reach this port can read and write backups"
+        );
+    }
+
+    let store = Store::open(&args.data)
+        .with_context(|| format!("could not open the data directory {}", args.data.display()))?;
+    let data_dir = store.root().display().to_string();
+    let state = AppState {
+        store: Arc::new(store),
+        auth: Arc::new(Auth::new(tokens.clone())),
+        max_chunk_bytes: args.max_chunk_bytes,
+    };
+
+    let app = api::router(state).layer(TraceLayer::new_for_http());
+
+    let listener = tokio::net::TcpListener::bind(args.listen)
+        .await
+        .with_context(|| format!("could not listen on {}", args.listen))?;
+    let bound = listener.local_addr().unwrap_or(args.listen);
+    tracing::info!(
+        address = %bound,
+        data = %data_dir,
+        tokens = tokens.len(),
+        "EasyBackup server ready"
+    );
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("the server stopped unexpectedly")?;
+
+    tracing::info!("shut down cleanly");
+    Ok(())
+}
+
+fn collect_tokens(args: &Args) -> Result<Vec<String>> {
+    let mut tokens: Vec<String> =
+        args.tokens.iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+
+    if let Some(path) = &args.token_file {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("could not read the token file {}", path.display()))?;
+        for line in text.lines() {
+            let token = line.split('#').next().unwrap_or("").trim();
+            if !token.is_empty() {
+                tokens.push(token.to_string());
+            }
+        }
+    }
+
+    tokens.sort();
+    tokens.dedup();
+    Ok(tokens)
+}
+
+/// Resolves on Ctrl-C, or on SIGTERM so that `systemctl stop` and `docker stop`
+/// end the process cleanly rather than by timeout.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => tracing::warn!(%error, "could not listen for SIGTERM"),
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received Ctrl-C, shutting down"),
+        _ = terminate => tracing::info!("received SIGTERM, shutting down"),
+    }
+}

@@ -1,0 +1,8 @@
+[Unit]
+Description=Back up the home directory to EasyBackup
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Settings come from ~/.config/easybackup/config.json; see `easybackup config set`.
+ExecStart=/usr/local/bin/easybackup backup %h --quiet --tag nightly

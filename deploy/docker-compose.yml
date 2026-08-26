@@ -1,0 +1,22 @@
+# Minimal deployment: one server, one volume.
+#
+#   docker compose run --rm easybackup --new-token   # generate a token
+#   EASYBACKUP_TOKENS=<token> docker compose up -d
+#
+# The server speaks plain HTTP. Put it behind a reverse proxy with TLS, or keep
+# it on a private network or VPN.
+services:
+  easybackup:
+    build: ..
+    image: easybackup-server:latest
+    container_name: easybackup
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      EASYBACKUP_TOKENS: ${EASYBACKUP_TOKENS:?set EASYBACKUP_TOKENS to one or more comma-separated tokens}
+    volumes:
+      - easybackup-data:/data
+
+volumes:
+  easybackup-data:

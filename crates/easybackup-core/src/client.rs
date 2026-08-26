@@ -1,0 +1,265 @@
+//! Blocking HTTP client for the EasyBackup server.
+
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use ureq::Body;
+use ureq::http::Response;
+
+use crate::chunker::hash_chunk;
+use crate::error::{Error, Result};
+use crate::manifest::{
+    PROTOCOL_VERSION, Snapshot, SnapshotSummary, validate_hash, validate_repo_name,
+};
+use crate::protocol::{
+    ErrorBody, GcReport, MissingChunksRequest, MissingChunksResponse, RepoInfo, ServerInfo,
+    ServerStats,
+};
+
+/// Chunks are at most a few MiB, but manifests of large trees can be big.
+const MAX_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
+const RETRIES: u32 = 3;
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    agent: ureq::Agent,
+    base_url: String,
+    token: Option<String>,
+}
+
+impl Client {
+    pub fn new(base_url: &str, token: Option<String>) -> Result<Self> {
+        let base_url = normalize_base_url(base_url)?;
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(300)))
+            .timeout_connect(Some(Duration::from_secs(15)))
+            // We want the response body of a failure, not just its status code.
+            .http_status_as_error(false)
+            .user_agent(concat!("easybackup/", env!("CARGO_PKG_VERSION")))
+            .build();
+        Ok(Self { agent: ureq::Agent::new_with_config(config), base_url, token })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn info(&self) -> Result<ServerInfo> {
+        let info: ServerInfo = self.get_json("/v1/info")?;
+        if info.protocol != PROTOCOL_VERSION {
+            return Err(Error::Protocol(format!(
+                "server speaks protocol {} but this build speaks {PROTOCOL_VERSION}",
+                info.protocol
+            )));
+        }
+        Ok(info)
+    }
+
+    pub fn repos(&self) -> Result<Vec<RepoInfo>> {
+        self.get_json("/v1/repos")
+    }
+
+    pub fn stats(&self) -> Result<ServerStats> {
+        self.get_json("/v1/stats")
+    }
+
+    /// Asks which of `hashes` the server does not already hold.
+    pub fn missing_chunks(&self, repo: &str, hashes: &[String]) -> Result<Vec<String>> {
+        validate_repo_name(repo)?;
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = self.url(&format!("/v1/repos/{repo}/chunks/missing"));
+        let body = MissingChunksRequest { hashes: hashes.to_vec() };
+        let response: MissingChunksResponse = self.retry(|| {
+            let res =
+                self.authorize(self.agent.post(&url)).send_json(&body).map_err(transport_error)?;
+            read_json(res)
+        })?;
+        Ok(response.missing)
+    }
+
+    pub fn put_chunk(&self, hash: &str, data: &[u8]) -> Result<()> {
+        validate_hash(hash)?;
+        let url = self.url(&format!("/v1/chunks/{hash}"));
+        self.retry(|| {
+            let res = self
+                .authorize(self.agent.put(&url))
+                .content_type("application/octet-stream")
+                .send(data)
+                .map_err(transport_error)?;
+            check_status(res).map(|_| ())
+        })
+    }
+
+    /// Downloads a chunk and verifies that it hashes to the address we asked for.
+    pub fn get_chunk(&self, hash: &str) -> Result<Vec<u8>> {
+        validate_hash(hash)?;
+        let url = self.url(&format!("/v1/chunks/{hash}"));
+        let data = self.retry(|| {
+            let res = self.authorize(self.agent.get(&url)).call().map_err(transport_error)?;
+            let mut res = check_status(res)?;
+            res.body_mut()
+                .with_config()
+                .limit(MAX_RESPONSE_BYTES)
+                .read_to_vec()
+                .map_err(|e| Error::Transport(format!("could not read chunk {hash}: {e}")))
+        })?;
+
+        let actual = hash_chunk(&data);
+        if actual != hash {
+            return Err(Error::Integrity { hash: hash.to_string(), actual });
+        }
+        Ok(data)
+    }
+
+    pub fn create_snapshot(&self, snapshot: &Snapshot) -> Result<SnapshotSummary> {
+        validate_repo_name(&snapshot.repo)?;
+        let url = self.url(&format!("/v1/repos/{}/snapshots", snapshot.repo));
+        self.retry(|| {
+            let res = self
+                .authorize(self.agent.post(&url))
+                .send_json(snapshot)
+                .map_err(transport_error)?;
+            read_json(res)
+        })
+    }
+
+    /// Lists snapshots, newest first. `repo` of `None` spans every repository.
+    pub fn snapshots(&self, repo: Option<&str>) -> Result<Vec<SnapshotSummary>> {
+        match repo {
+            Some(repo) => {
+                validate_repo_name(repo)?;
+                self.get_json(&format!("/v1/repos/{repo}/snapshots"))
+            }
+            None => self.get_json("/v1/snapshots"),
+        }
+    }
+
+    pub fn snapshot(&self, repo: &str, id: &str) -> Result<Snapshot> {
+        validate_repo_name(repo)?;
+        validate_snapshot_id(id)?;
+        self.get_json(&format!("/v1/repos/{repo}/snapshots/{id}"))
+    }
+
+    pub fn delete_snapshot(&self, repo: &str, id: &str) -> Result<()> {
+        validate_repo_name(repo)?;
+        validate_snapshot_id(id)?;
+        let url = self.url(&format!("/v1/repos/{repo}/snapshots/{id}"));
+        self.retry(|| {
+            let res = self.authorize(self.agent.delete(&url)).call().map_err(transport_error)?;
+            check_status(res).map(|_| ())
+        })
+    }
+
+    /// Deletes chunks that no snapshot references any more.
+    pub fn collect_garbage(&self) -> Result<GcReport> {
+        let url = self.url("/v1/maintenance/gc");
+        let res = self.authorize(self.agent.post(&url)).send_empty().map_err(transport_error)?;
+        read_json(res)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let url = self.url(path);
+        self.retry(|| {
+            let res = self.authorize(self.agent.get(&url)).call().map_err(transport_error)?;
+            read_json(res)
+        })
+    }
+
+    fn authorize<T>(&self, request: ureq::RequestBuilder<T>) -> ureq::RequestBuilder<T> {
+        match &self.token {
+            Some(token) => request.header("Authorization", &format!("Bearer {token}")),
+            None => request,
+        }
+    }
+
+    /// Backups run for a long time over links that hiccup; retry the transient
+    /// failures rather than losing an hour of uploaded chunks.
+    fn retry<T>(&self, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut attempt = 0;
+        loop {
+            match operation() {
+                Err(error) if error.is_transient() && attempt + 1 < RETRIES => {
+                    let backoff = Duration::from_millis(250 << attempt);
+                    tracing::warn!(%error, ?backoff, "request failed, retrying");
+                    std::thread::sleep(backoff);
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+fn read_json<T: DeserializeOwned>(response: Response<Body>) -> Result<T> {
+    let mut response = check_status(response)?;
+    response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE_BYTES)
+        .read_json()
+        .map_err(|e| Error::Protocol(format!("could not decode the server's response: {e}")))
+}
+
+fn check_status(mut response: Response<Body>) -> Result<Response<Body>> {
+    let status = response.status().as_u16();
+    if status < 400 {
+        return Ok(response);
+    }
+    let body = response.body_mut().read_to_string().unwrap_or_default();
+    let message = serde_json::from_str::<ErrorBody>(&body).map(|e| e.error).unwrap_or_else(|_| {
+        let trimmed = body.trim();
+        if trimmed.is_empty() { "no details".to_string() } else { trimmed.to_string() }
+    });
+    Err(Error::Server { status, message })
+}
+
+fn transport_error(error: ureq::Error) -> Error {
+    Error::Transport(error.to_string())
+}
+
+fn normalize_base_url(input: &str) -> Result<String> {
+    let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(Error::Config("server address is empty".into()));
+    }
+    let url =
+        if trimmed.contains("://") { trimmed.to_string() } else { format!("http://{trimmed}") };
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(Error::Config(format!("server address must be http or https, got `{input}`")));
+    }
+    Ok(url)
+}
+
+fn validate_snapshot_id(id: &str) -> Result<()> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if ok { Ok(()) } else { Err(Error::other(format!("`{id}` is not a valid snapshot id"))) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_urls_get_a_scheme_and_lose_trailing_slashes() {
+        assert_eq!(normalize_base_url("example.com:8787/").unwrap(), "http://example.com:8787");
+        assert_eq!(normalize_base_url(" https://backup.lan/ ").unwrap(), "https://backup.lan");
+        assert!(normalize_base_url("").is_err());
+        assert!(normalize_base_url("ftp://backup.lan").is_err());
+    }
+
+    #[test]
+    fn snapshot_ids_are_restricted() {
+        assert!(validate_snapshot_id("20260826-abc123").is_ok());
+        for bad in ["", "../etc", "has space", "a/b"] {
+            assert!(validate_snapshot_id(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+}

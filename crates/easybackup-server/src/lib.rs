@@ -1,0 +1,6 @@
+//! The EasyBackup server as a library, so that the binary and the end-to-end
+//! tests build the same router over the same storage.
+
+pub mod api;
+pub mod auth;
+pub mod store;
