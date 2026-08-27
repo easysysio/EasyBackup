@@ -113,6 +113,27 @@ impl Client {
         Ok(data)
     }
 
+    /// Downloads one file from a snapshot, reassembled by the server.
+    ///
+    /// The server streams the file's chunks, so this is a single request rather
+    /// than one per chunk. Whole-tree work should still go through
+    /// [`crate::restore`], which writes to disk instead of to memory.
+    pub fn download_file(&self, repo: &str, id: &str, path: &str) -> Result<Vec<u8>> {
+        validate_repo_name(repo)?;
+        validate_snapshot_id(id)?;
+        let url = self
+            .url(&format!("/v1/repos/{repo}/snapshots/{id}/file?path={}", percent_encode(path)));
+        self.retry(|| {
+            let res = self.authorize(self.agent.get(&url)).call().map_err(transport_error)?;
+            let mut res = check_status(res)?;
+            res.body_mut()
+                .with_config()
+                .limit(MAX_RESPONSE_BYTES)
+                .read_to_vec()
+                .map_err(|e| Error::Transport(format!("could not read `{path}`: {e}")))
+        })
+    }
+
     pub fn create_snapshot(&self, snapshot: &Snapshot) -> Result<SnapshotSummary> {
         validate_repo_name(&snapshot.repo)?;
         let url = self.url(&format!("/v1/repos/{}/snapshots", snapshot.repo));
@@ -236,6 +257,19 @@ fn normalize_base_url(input: &str) -> Result<String> {
     Ok(url)
 }
 
+/// Percent-encodes a value for use in a query string.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(byte) {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn validate_snapshot_id(id: &str) -> Result<()> {
     let ok = !id.is_empty()
         && id.len() <= 64
@@ -253,6 +287,14 @@ mod tests {
         assert_eq!(normalize_base_url(" https://backup.lan/ ").unwrap(), "https://backup.lan");
         assert!(normalize_base_url("").is_err());
         assert!(normalize_base_url("ftp://backup.lan").is_err());
+    }
+
+    #[test]
+    fn query_values_are_percent_encoded() {
+        assert_eq!(percent_encode("notes/a b.txt"), "notes%2Fa%20b.txt");
+        assert_eq!(percent_encode("plain-name_1.txt"), "plain-name_1.txt");
+        // Nothing that could end the query string or start a new parameter survives.
+        assert_eq!(percent_encode("a&b=c#d"), "a%26b%3Dc%23d");
     }
 
     #[test]

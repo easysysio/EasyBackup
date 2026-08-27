@@ -29,12 +29,17 @@ struct TestServer {
 
 impl TestServer {
     fn start() -> Self {
+        Self::start_with_web(true)
+    }
+
+    fn start_with_web(serve_web: bool) -> Self {
         let data = tempfile::tempdir().expect("temp dir");
         let store = Store::open(data.path()).expect("open store");
         let state = AppState {
             store: Arc::new(store),
             auth: Arc::new(Auth::new([TOKEN.to_string()])),
             max_chunk_bytes: 8 * 1024 * 1024,
+            serve_web,
         };
 
         let (address_tx, address_rx) = std::sync::mpsc::channel();
@@ -65,6 +70,18 @@ impl TestServer {
 
     fn client_with_token(&self, token: Option<&str>) -> Client {
         Client::new(&format!("http://{}", self.address), token.map(str::to_string)).expect("client")
+    }
+
+    /// A raw request, for checking status codes and headers the typed client hides.
+    fn raw(&self, path: &str, token: Option<&str>) -> ureq::http::Response<ureq::Body> {
+        let mut request = ureq::get(format!("http://{}{path}", self.address))
+            .config()
+            .http_status_as_error(false)
+            .build();
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        request.call().expect("request")
     }
 }
 
@@ -416,4 +433,88 @@ fn following_symlinks_stores_what_they_point_at() {
     let link = target.path().join("link.txt");
     assert!(!std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     assert_eq!(std::fs::read(&link).unwrap(), b"hello easybackup");
+}
+
+#[test]
+fn the_web_interface_is_served_from_the_binary() {
+    let server = TestServer::start();
+
+    let mut page = server.raw("/", None);
+    assert_eq!(page.status(), 200);
+    assert!(
+        page.headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .starts_with("text/html"),
+        "the page should be served as HTML"
+    );
+    let body = page.body_mut().read_to_string().unwrap();
+    assert!(body.contains("EasyBackup"), "the page should name the product");
+    assert!(body.contains("/app.js"), "the page should load its script");
+
+    assert_eq!(server.raw("/app.js", None).status(), 200);
+    assert_eq!(server.raw("/styles.css", None).status(), 200);
+}
+
+#[test]
+fn the_web_interface_can_be_turned_off() {
+    let server = TestServer::start_with_web(false);
+
+    let mut page = server.raw("/", None);
+    assert_eq!(page.status(), 200);
+    let body = page.body_mut().read_to_string().unwrap();
+    assert!(body.contains("disabled"), "it should say the interface is off: {body}");
+    assert!(!body.contains("<html"), "no page should be served");
+
+    // Turning the interface off must not touch the API.
+    assert_eq!(server.raw("/v1/info", None).status(), 200);
+}
+
+#[test]
+fn a_file_can_be_downloaded_from_a_snapshot() {
+    let server = TestServer::start();
+    let client = server.client();
+    let source = make_source();
+
+    let outcome = backup::backup(&client, &options("laptop", source.path()), &mut |_| {}).unwrap();
+
+    // A small file, and one that spans several chunks.
+    let small = client.download_file("laptop", &outcome.summary.id, "hello.txt").unwrap();
+    assert_eq!(small, b"hello easybackup");
+
+    let big = client.download_file("laptop", &outcome.summary.id, "big.bin").unwrap();
+    assert_eq!(big, std::fs::read(source.path().join("big.bin")).unwrap());
+}
+
+#[test]
+fn downloads_name_the_file_and_refuse_anything_that_is_not_one() {
+    let server = TestServer::start();
+    let client = server.client();
+    let source = make_source();
+    let outcome = backup::backup(&client, &options("laptop", source.path()), &mut |_| {}).unwrap();
+
+    let path = format!("/v1/repos/laptop/snapshots/{}/file?path=", outcome.summary.id);
+    let response = server.raw(&format!("{path}nested%2Fnote.md"), Some(TOKEN));
+    assert_eq!(response.status(), 200);
+    let disposition = response
+        .headers()
+        .get("content-disposition")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(disposition.contains("note.md"), "unexpected disposition: {disposition}");
+    assert_eq!(
+        response.headers().get("content-length").and_then(|v| v.to_str().ok()),
+        Some("8"),
+        "the length should be known up front"
+    );
+
+    // Directories and paths that are not in the manifest are not downloads.
+    assert_eq!(server.raw(&format!("{path}nested"), Some(TOKEN)).status(), 400);
+    assert_eq!(server.raw(&format!("{path}..%2Fetc%2Fpasswd"), Some(TOKEN)).status(), 404);
+    assert_eq!(server.raw(&format!("{path}scratch.tmp"), Some(TOKEN)).status(), 404);
+
+    // And the endpoint is behind the token like everything else.
+    assert_eq!(server.raw(&format!("{path}hello.txt"), None).status(), 401);
 }

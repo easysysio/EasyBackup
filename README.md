@@ -15,8 +15,8 @@ costs no extra space.
   re-uploads only what is genuinely missing.
 - **Restore anywhere.** Manifests store portable paths, so a backup taken on
   Linux restores on macOS or Windows.
-- **Two interfaces over one engine.** The CLI and the GUI call exactly the same
-  backup and restore code.
+- **Three ways in.** A command line client, a desktop app, and a web interface
+  the server itself serves — the CLI and the desktop app share one engine.
 - **No database, no daemon on the client.** The server keeps everything in one
   directory you can copy, snapshot, or replicate.
 
@@ -25,7 +25,7 @@ costs no extra space.
 | Crate | Binary | What it is |
 | --- | --- | --- |
 | `crates/easybackup-core` | — | Chunking, manifests, the HTTP protocol, and the backup/restore engines |
-| `crates/easybackup-server` | `easybackup-server` | The storage server |
+| `crates/easybackup-server` | `easybackup-server` | The storage server and its web interface |
 | `crates/easybackup-cli` | `easybackup` | The command line client |
 | `crates/easybackup-gui` | `easybackup-gui` | The desktop client |
 
@@ -60,8 +60,9 @@ Generate an access token, then run the server with it:
 ./target/release/easybackup-server --data /var/lib/easybackup --token <token>
 ```
 
-It listens on `0.0.0.0:8787` by default. To run it without any token — only
-sensible on a trusted network — pass `--allow-anonymous`.
+It listens on `0.0.0.0:8787` by default, and serves its web interface there.
+To run it without any token — only sensible on a trusted network — pass
+`--allow-anonymous`; to serve the API without the web interface, pass `--no-web`.
 
 With Docker instead:
 
@@ -138,6 +139,24 @@ the way it does in `.gitignore`.
 collection spares any chunk written in the last hour, so it is safe to run while
 another machine is mid-backup.
 
+## Web interface
+
+Open the server's address in a browser: `http://backup.lan:8787`. Paste an
+access token once and it stays in that browser.
+
+The page has three tabs: **Overview** (storage totals and garbage collection),
+**Repositories**, and **Snapshots** (browse a snapshot's contents, filter it,
+download individual files, forget a snapshot). Downloading a file asks the
+server to reassemble it from its chunks, so nothing needs to be installed on the
+machine you are sitting at.
+
+It is deliberately a viewer and a restorer, not a backup client: a web page
+cannot read the filesystem it would need to back up. Use the CLI or the desktop
+app for that, and for restoring a whole tree.
+
+The interface is built into the server binary — no separate files to deploy, no
+CDN, no network access beyond the server itself. `--no-web` turns it off.
+
 ## Desktop app
 
 ```bash
@@ -172,6 +191,9 @@ for the endpoints, the manifest schema and what a third-party client has to do.
 
 ## Security
 
+- **The web interface** keeps its token in the browser's `localStorage` and
+  sends it as a bearer token, the same way the CLI does. On a shared computer,
+  use "Sign out" — or `--no-web`.
 - **Transport.** The server speaks HTTP, not HTTPS. Run it behind a reverse
   proxy that terminates TLS, or keep it on a private network or VPN. Tokens are
   sent in a header, so plain HTTP over the open internet would expose them.
@@ -227,7 +249,7 @@ Worth knowing before you rely on it:
   run over a large tree is I/O-bound even when nothing has changed. Unchanged
   data is still not uploaded.
 - One token grants access to every repository.
-- No web interface; the GUI is a desktop application.
+- The web interface cannot create backups, and downloads one file at a time.
 
 ## License
 

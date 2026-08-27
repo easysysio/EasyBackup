@@ -44,11 +44,24 @@ not scoped: any valid token can act on any repository.
 | `GET` | `/v1/repos/{repo}/snapshots` | — | `SnapshotSummary[]`, newest first |
 | `GET` | `/v1/repos/{repo}/snapshots/{id}` | — | `Snapshot` |
 | `DELETE` | `/v1/repos/{repo}/snapshots/{id}` | — | `204` |
+| `GET` | `/v1/repos/{repo}/snapshots/{id}/file?path=…` | — | one file, reassembled and streamed |
 | `POST` | `/v1/maintenance/gc` | — | `GcReport` |
 
 At most 10 000 hashes may be asked about in one `chunks/missing` call. Chunk
 uploads are limited to the server's `max_chunk_bytes` (8 MiB by default, reported
 by `/v1/info`); manifests to 256 MiB.
+
+`GET .../file` names an entry with a `path` query parameter, matched against the
+manifest — it is never turned into a filesystem path. It answers `400` for
+anything that is not a regular file and `404` for a path the snapshot does not
+contain, and streams the chunks in order with `Content-Length` and a
+`Content-Disposition` naming the file. It exists for one-file restores, such as
+the ones the web interface offers; a client restoring a whole tree should fetch
+chunks itself and write them to disk.
+
+The server also serves its web interface at `/`, with `/app.js` and
+`/styles.css`. Those three are the only non-`/v1` paths, they are unauthenticated
+(the page holds no data of its own), and `--no-web` removes them.
 
 Failures always carry `{"error": "<human readable>"}`.
 

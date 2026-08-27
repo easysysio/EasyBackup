@@ -48,6 +48,10 @@ struct Args {
     #[arg(long, env = "EASYBACKUP_MAX_CHUNK_BYTES", default_value_t = DEFAULT_MAX_CHUNK_BYTES)]
     max_chunk_bytes: usize,
 
+    /// Do not serve the browser interface at /.
+    #[arg(long)]
+    no_web: bool,
+
     /// Print a freshly generated access token and exit.
     #[arg(long)]
     new_token: bool,
@@ -72,10 +76,13 @@ async fn main() -> Result<()> {
     let tokens = collect_tokens(&args)?;
     if tokens.is_empty() && !args.allow_anonymous {
         anyhow::bail!(
-            "no access tokens configured.\n\
-             Generate one with `easybackup-server --new-token` and pass it with --token, \
-             or start with --allow-anonymous if this server is only reachable from a \
-             trusted network."
+            "no access tokens configured.\n\n\
+             Give the server a token:\n    \
+             easybackup-server --token $(easybackup-server --new-token)\n\n\
+             Or, if this server is only reachable from a trusted network, run it open:\n    \
+             easybackup-server --allow-anonymous\n\n\
+             Running it through cargo? The server's flags go after `--`:\n    \
+             cargo run -p easybackup-server -- --allow-anonymous"
         );
     }
     if tokens.is_empty() {
@@ -91,6 +98,7 @@ async fn main() -> Result<()> {
         store: Arc::new(store),
         auth: Arc::new(Auth::new(tokens.clone())),
         max_chunk_bytes: args.max_chunk_bytes,
+        serve_web: !args.no_web,
     };
 
     let app = api::router(state).layer(TraceLayer::new_for_http());
@@ -103,6 +111,7 @@ async fn main() -> Result<()> {
         address = %bound,
         data = %data_dir,
         tokens = tokens.len(),
+        web = !args.no_web,
         "EasyBackup server ready"
     );
 

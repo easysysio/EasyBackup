@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>EasyBackup</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='14' font-size='14'>🗄️</text></svg>"
+    />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="mark" aria-hidden="true">🗄️</span>
+        <span>EasyBackup</span>
+      </div>
+      <div class="topbar-meta">
+        <span id="server-version" class="muted"></span>
+        <button id="sign-out" class="ghost" hidden>Sign out</button>
+      </div>
+    </header>
+
+    <!-- Shown until a token that the server accepts has been supplied. -->
+    <main id="sign-in" class="centered" hidden>
+      <form class="card sign-in-card" id="sign-in-form">
+        <h1>Access token</h1>
+        <p class="muted">
+          This server requires a token. It is kept in this browser only, and sent as a bearer
+          token with every request.
+        </p>
+        <input
+          id="token-input"
+          type="password"
+          autocomplete="current-password"
+          placeholder="Paste your token"
+          aria-label="Access token"
+        />
+        <button type="submit" class="primary">Connect</button>
+        <p id="sign-in-error" class="error" hidden></p>
+      </form>
+    </main>
+
+    <main id="app" hidden>
+      <nav class="tabs" role="tablist">
+        <button class="tab" data-tab="overview" role="tab">Overview</button>
+        <button class="tab" data-tab="repos" role="tab">Repositories</button>
+        <button class="tab" data-tab="snapshots" role="tab">Snapshots</button>
+      </nav>
+
+      <section id="tab-overview" class="panel" role="tabpanel">
+        <div id="stats" class="stat-grid"></div>
+        <div class="card">
+          <h2>Maintenance</h2>
+          <p class="muted">
+            Garbage collection deletes chunks that no snapshot references any more. Chunks
+            written in the last hour are spared, so it is safe to run while a backup is in
+            flight.
+          </p>
+          <button id="run-gc" class="danger">Collect garbage</button>
+        </div>
+      </section>
+
+      <section id="tab-repos" class="panel" role="tabpanel" hidden>
+        <div class="card">
+          <h2>Repositories</h2>
+          <div id="repos-table"></div>
+        </div>
+      </section>
+
+      <section id="tab-snapshots" class="panel" role="tabpanel" hidden>
+        <div class="card">
+          <div class="card-header">
+            <h2>Snapshots</h2>
+            <label class="inline">
+              Repository
+              <select id="repo-filter"></select>
+            </label>
+          </div>
+          <div id="snapshots-table"></div>
+        </div>
+
+        <div class="card" id="snapshot-detail" hidden>
+          <div class="card-header">
+            <h2 id="snapshot-title">Snapshot</h2>
+            <label class="inline">
+              Filter
+              <input id="entry-filter" type="search" placeholder="e.g. *.pdf or reports/" />
+            </label>
+          </div>
+          <p id="snapshot-meta" class="muted"></p>
+          <div id="entries-table"></div>
+        </div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" hidden></div>
+
+    <dialog id="confirm-dialog">
+      <form method="dialog">
+        <h2 id="confirm-title">Please confirm</h2>
+        <p id="confirm-body"></p>
+        <menu>
+          <button value="cancel" class="ghost">Cancel</button>
+          <button value="confirm" class="danger">Confirm</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
