@@ -200,6 +200,9 @@ for the endpoints, the manifest schema and what a third-party client has to do.
 - **Tokens.** Any valid token can read and write every repository — tokens
   separate "who may talk to this server" from the outside world, not one client
   from another. Give each machine its own token so you can revoke one of them.
+- **Shared storage.** Every repository draws on one pool of chunks, which is
+  what makes deduplication work across machines. It also means a client can
+  discover whether a particular chunk is already stored.
 - **At rest.** Chunks are stored as-is. There is no client-side encryption yet,
   so anyone who can read the data directory can read the backups. Use an
   encrypted filesystem underneath if that matters.
@@ -239,17 +242,80 @@ cargo fmt --all
 socket and drives it with the real client: backup, restore, deduplication,
 filters, authentication and path-traversal defences.
 
-## Limitations
+## What EasyBackup does not do
 
-Worth knowing before you rely on it:
+Nothing below is a bug — it is scope. Read it before you rely on this for
+anything you cannot afford to lose.
 
-- No client-side encryption or compression.
-- No retention policies; `forget` takes one snapshot at a time.
-- Backups re-read every file — there is no cached index of unchanged files, so a
-  run over a large tree is I/O-bound even when nothing has changed. Unchanged
-  data is still not uploaded.
-- One token grants access to every repository.
-- The web interface cannot create backups, and downloads one file at a time.
+**Protecting the data**
+
+- **No client-side encryption.** Chunks reach the server as plain bytes and are
+  stored that way. Anyone who can read the data directory can read your files.
+  Put an encrypted filesystem underneath if that matters.
+- **No compression.** A gigabyte of logs costs a gigabyte, minus whatever
+  deduplication saves.
+- **No scrub.** `verify` checks that every chunk a snapshot needs is *present*,
+  not that it still hashes correctly, so bit rot on the server is not detected
+  in advance. The CLI and the desktop app do verify each chunk as they download
+  it, so corruption surfaces during a restore — the worst moment to learn about
+  it. Downloads through the web interface are not verified client-side.
+- **No off-site copy, no replication.** Copying the data directory somewhere
+  else is your job (it is safe to copy: chunk files are immutable).
+
+**Access control**
+
+- **One token, full access.** Any valid token can read, write and delete in
+  every repository, and can run garbage collection. There are no users, roles
+  or per-repository scopes. Separate tokens exist so you can revoke one machine,
+  not so you can limit one.
+- **Repositories share one object store.** Deduplication spans every
+  repository, so two machines backing up the same file store it once — and a
+  client can tell whether a given chunk already exists on the server.
+- **No TLS, no rate limits, no quotas, no audit log.** Terminate TLS in a
+  reverse proxy and put the server on a network you trust.
+
+**What a snapshot records**
+
+- **Permissions and modification time only.** Ownership (uid/gid), ACLs,
+  extended attributes, Windows ACLs, creation times and flags are not stored,
+  and a restore does not reinstate them.
+- **Hard links become separate files** on restore (their contents still
+  deduplicate), and **sparse files are stored and restored expanded**.
+- **Sockets, FIFOs and device nodes are skipped**, since they have no portable
+  meaning in a restore.
+- **No filesystem snapshotting** — no VSS, LVM or APFS snapshots. A file that
+  changes while it is being read can be captured half-old and half-new. Back up
+  trees that are at rest, or quiesce the application first. Live databases need
+  a dump, not this.
+
+**Running backups**
+
+- **No scheduler and no agent.** Nothing runs in the background on a client;
+  drive `easybackup backup` from cron, a systemd timer or launchd. There are
+  examples in [deploy/](deploy).
+- **No local index.** Every run re-reads and re-hashes every file, so a backup
+  of a large tree is I/O-bound even when nothing changed. Unchanged data is not
+  uploaded — but it is read.
+- **Sequential.** One file, one chunk, one connection at a time. There is no
+  parallel hashing or uploading, and no bandwidth limit.
+- **Excludes only.** `backup` takes `--exclude`; there is no include-only mode
+  and no ignore file. (`ls` and `restore` do take `--include`.)
+
+**Managing snapshots**
+
+- **No retention policies.** `forget` deletes one snapshot at a time; there is
+  no "keep the last 7 daily, 4 weekly".
+- **No repository deletion or renaming**, and no way to move a snapshot between
+  repositories.
+- **No diff between snapshots**, and no mount or FUSE view of one.
+
+**The web interface**
+
+- **It cannot create backups.** A web page cannot read the filesystem it would
+  need to back up; that is what the CLI and desktop app are for.
+- **One file at a time.** There is no folder download, no zip of a whole
+  snapshot, and no way to restore a tree with its permissions and timestamps
+  from the browser.
 
 ## License
 
