@@ -247,7 +247,15 @@ pub fn agent_command(cli: &Cli, action: &AgentAction) -> Result<()> {
             // Surface a missing server or an untrusted certificate while
             // somebody is looking, rather than in the log.
             let config = ClientConfig::load_at(&files.config)?;
-            config.client()?.stats().context("the agent would not be able to do backups")?;
+            let client = config.client()?;
+            let context = "the agent would not be able to do backups";
+            if config.jobs.is_empty() {
+                client.whoami().context(context)?;
+            }
+            for job in &config.jobs {
+                let repo = config.resolve_repo(job.repo.as_deref())?;
+                client.check_access(&repo).with_context(|| format!("{context} ({})", job.name))?;
+            }
 
             let service = Service::new(&files.config, scope)?;
             service.install()?;

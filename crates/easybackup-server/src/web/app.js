@@ -6,13 +6,16 @@
 
 "use strict";
 
-const TOKEN_KEY = "easybackup.token";
+// Earlier versions kept a full-access token here; it must not linger.
+localStorage.removeItem("easybackup.token");
+
 // Rendering every entry of a huge snapshot would lock the page up.
 const MAX_ROWS = 2000;
 
 const state = {
-  token: "",
   info: null,
+  who: null,
+  clients: [],
   repos: [],
   snapshots: [],
   manifest: null,
@@ -112,12 +115,15 @@ function confirmAction(title, body) {
 // ---- talking to the server ------------------------------------------------
 
 async function api(path, options = {}) {
+  // The session cookie identifies us; this header proves the request came from
+  // this page and not from another site using the same browser.
   const headers = new Headers(options.headers || {});
-  if (state.token) headers.set("Authorization", `Bearer ${state.token}`);
+  headers.set("X-EasyBackup", "web");
+  if (options.body) headers.set("Content-Type", "application/json");
 
   const response = await fetch(path, { ...options, headers });
-  if (response.status === 401) {
-    showSignIn("That token was not accepted.");
+  if (response.status === 401 && path !== "/v1/session") {
+    showSignIn(state.who ? "Your session has ended. Please sign in again." : "");
     throw new Error("unauthorized");
   }
   if (!response.ok) {
@@ -146,31 +152,56 @@ function showSignIn(message) {
   const error = byId("sign-in-error");
   error.textContent = message || "";
   error.hidden = !message;
-  byId("token-input").focus();
+  byId("no-users").hidden = !state.info || state.info.has_users;
+  // Nothing of the last session may stay behind on the page.
+  state.who = null;
+  state.manifest = null;
+  byId("who").textContent = "";
+  byId("snapshot-detail").hidden = true;
+  if (byId("token-dialog").open) closeTokenDialog();
+  byId("password").value = "";
+  byId(byId("username").value ? "password" : "username").focus();
 }
 
 function showApp() {
   byId("sign-in").hidden = true;
   byId("app").hidden = false;
-  byId("sign-out").hidden = !(state.info && state.info.auth_required);
+  const signedIn = state.who && state.who.kind === "user";
+  byId("sign-out").hidden = !signedIn;
+  byId("who").textContent = signedIn ? state.who.name : "";
 }
 
 byId("sign-in-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  state.token = byId("token-input").value.trim();
+  const button = event.target.querySelector("button[type=submit]");
+  button.disabled = true;
   try {
+    const who = await apiJson("/v1/session", {
+      method: "POST",
+      body: JSON.stringify({
+        username: byId("username").value.trim(),
+        password: byId("password").value,
+      }),
+    });
+    byId("password").value = "";
+    state.who = who;
     await loadEverything();
-    localStorage.setItem(TOKEN_KEY, state.token);
     showApp();
   } catch (error) {
     if (error.message !== "unauthorized") showSignIn(error.message);
+  } finally {
+    button.disabled = false;
   }
 });
 
-byId("sign-out").addEventListener("click", () => {
-  state.token = "";
-  localStorage.removeItem(TOKEN_KEY);
-  showSignIn();
+byId("sign-out").addEventListener("click", async () => {
+  try {
+    await api("/v1/session", { method: "DELETE" });
+    showSignIn();
+  } catch (error) {
+    // Saying "signed out" while the session lives on would be worse.
+    toast(`Could not sign out: ${error.message}`, true);
+  }
 });
 
 // ---- tabs -----------------------------------------------------------------
@@ -299,9 +330,9 @@ function buildMatcher(pattern) {
   const anchored = trimmed.includes("/");
   const source = trimmed
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*\*/g, " ")
+    .replace(/\*\*/g, "\u0000")
     .replace(/\*/g, "[^/]*")
-    .replace(/ /g, ".*")
+    .replace(/\u0000/g, ".*")
     .replace(/\?/g, "[^/]");
 
   let regexp;
@@ -341,10 +372,13 @@ function renderEntries() {
       }),
       el("td", {}, [
         entry.kind === "file"
-          ? el("button", {
-              class: "link",
+          ? el("a", {
+              // The browser streams this straight to disk, whatever its size.
+              href:
+                `/v1/repos/${encodeURIComponent(manifest.repo)}/snapshots/` +
+                `${encodeURIComponent(manifest.id)}/file?path=${encodeURIComponent(entry.path)}`,
+              download: entry.path.split("/").pop() || "download",
               text: "Download",
-              onclick: (event) => downloadEntry(manifest, entry, event.target),
             })
           : null,
       ]),
@@ -371,8 +405,14 @@ function renderEntries() {
 // ---- actions --------------------------------------------------------------
 
 async function loadEverything() {
-  const [stats, repos] = await Promise.all([apiJson("/v1/stats"), apiJson("/v1/repos")]);
+  const [stats, repos, clients] = await Promise.all([
+    apiJson("/v1/stats"),
+    apiJson("/v1/repos"),
+    apiJson("/v1/clients"),
+  ]);
   state.repos = repos;
+  state.clients = clients;
+  renderClients();
   renderStats(stats);
   renderRepos();
   renderRepoFilter();
@@ -424,30 +464,94 @@ async function forgetSnapshot(snapshot) {
   }
 }
 
-async function downloadEntry(manifest, entry, button) {
-  const name = entry.path.split("/").pop() || "download";
-  button.disabled = true;
-  document.body.classList.add("busy");
+// ---- clients --------------------------------------------------------------
+
+function renderClients() {
+  const rows = state.clients.map((client) => {
+    const repo = state.repos.find((candidate) => candidate.name === client.repo);
+    return el("tr", {}, [
+      el("td", { text: client.name }),
+      el("td", { text: client.repo }),
+      el("td", { text: client.last_seen ? formatTime(client.last_seen) : "never" }),
+      el("td", { text: repo ? formatTime(repo.latest_snapshot) : "never" }),
+      el("td", {}, [
+        el("button", { class: "link", text: "Revoke", onclick: () => revokeClient(client) }),
+      ]),
+    ]);
+  });
+  byId("clients-table").replaceChildren(
+    table(["Name", "Repository", "Last seen", "Last backup", ""], rows),
+  );
+}
+
+async function reloadClients() {
+  state.clients = await apiJson("/v1/clients");
+  renderClients();
+}
+
+byId("client-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const name = byId("client-name").value.trim();
+  const repo = byId("client-repo").value.trim() || null;
   try {
-    const response = await api(
-      `/v1/repos/${encodeURIComponent(manifest.repo)}/snapshots/` +
-        `${encodeURIComponent(manifest.id)}/file?path=${encodeURIComponent(entry.path)}`,
-    );
-    // The whole file passes through memory here, which is fine for the
-    // documents this view is meant for. Whole-tree restores belong to the CLI.
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const link = el("a", { href: url, download: name });
-    document.body.append(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-    toast(`Downloaded ${name} (${formatBytes(blob.size)})`);
+    const created = await apiJson("/v1/clients", {
+      method: "POST",
+      body: JSON.stringify({ name, repo }),
+    });
+    form.reset();
+    showToken(created);
+    await reloadClients();
   } catch (error) {
     toast(error.message, true);
-  } finally {
-    button.disabled = false;
-    document.body.classList.remove("busy");
+  }
+});
+
+function showToken({ client, token, fingerprint }) {
+  // Every value is limited to characters that need no quoting in any shell.
+  let command = `easybackup config set --server ${location.origin} --repo ${client.repo}`;
+  if (fingerprint) command += ` --fingerprint ${fingerprint}`;
+  command += ` --token ${token}`;
+  byId("token-title").textContent = `Set up ${client.name}`;
+  byId("token-command").value = command;
+  byId("token-dialog").showModal();
+}
+
+function closeTokenDialog() {
+  byId("token-command").value = "";
+  byId("token-dialog").close();
+}
+
+byId("token-done").addEventListener("click", closeTokenDialog);
+byId("token-dialog").addEventListener("cancel", closeTokenDialog);
+byId("token-copy").addEventListener("click", async () => {
+  const command = byId("token-command");
+  command.select();
+  try {
+    await navigator.clipboard.writeText(command.value);
+    byId("token-copy").textContent = "Copied";
+  } catch {
+    // Not every browser allows it; the text is selected, ready for Ctrl-C.
+    byId("token-copy").textContent = "Press Ctrl-C or ⌘C";
+  }
+  setTimeout(() => {
+    byId("token-copy").textContent = "Copy";
+  }, 3000);
+});
+
+async function revokeClient(client) {
+  const confirmed = await confirmAction(
+    `Revoke ${client.name}?`,
+    "Its token stops working now, so that machine can no longer back up or restore. " +
+      "The backups it made are kept.",
+  );
+  if (!confirmed) return;
+  try {
+    await api(`/v1/clients/${encodeURIComponent(client.name)}`, { method: "DELETE" });
+    toast(`Revoked ${client.name}`);
+    await reloadClients();
+  } catch (error) {
+    toast(error.message, true);
   }
 }
 
@@ -496,13 +600,9 @@ async function boot() {
     return;
   }
 
-  state.token = localStorage.getItem(TOKEN_KEY) || "";
-  if (state.info.auth_required && !state.token) {
-    showSignIn();
-    return;
-  }
-
   try {
+    // Answers 401, which shows the sign-in form, unless a session is running.
+    state.who = await apiJson("/v1/whoami");
     await loadEverything();
     showApp();
   } catch (error) {

@@ -19,26 +19,29 @@
       </div>
       <div class="topbar-meta">
         <span id="server-version" class="muted"></span>
+        <span id="who" class="muted"></span>
         <button id="sign-out" class="ghost" hidden>Sign out</button>
       </div>
     </header>
 
-    <!-- Shown until a token that the server accepts has been supplied. -->
+    <!-- Shown until somebody has signed in. -->
     <main id="sign-in" class="centered" hidden>
       <form class="card sign-in-card" id="sign-in-form">
-        <h1>Access token</h1>
-        <p class="muted">
-          This server requires a token. It is kept in this browser only, and sent as a bearer
-          token with every request.
+        <h1>Sign in</h1>
+        <p id="no-users" class="muted" hidden>
+          Nobody has an account on this server yet. Create one on the server itself, with
+          <code>easybackup-server user add &lt;name&gt;</code> and the same
+          <code>--data</code> directory it runs with, then reload this page.
         </p>
-        <input
-          id="token-input"
-          type="password"
-          autocomplete="current-password"
-          placeholder="Paste your token"
-          aria-label="Access token"
-        />
-        <button type="submit" class="primary">Connect</button>
+        <label class="field">
+          Name
+          <input id="username" type="text" autocomplete="username" autocapitalize="none" required />
+        </label>
+        <label class="field">
+          Password
+          <input id="password" type="password" autocomplete="current-password" required />
+        </label>
+        <button type="submit" class="primary">Sign in</button>
         <p id="sign-in-error" class="error" hidden></p>
       </form>
     </main>
@@ -48,6 +51,7 @@
         <button class="tab" data-tab="overview" role="tab">Overview</button>
         <button class="tab" data-tab="repos" role="tab">Repositories</button>
         <button class="tab" data-tab="snapshots" role="tab">Snapshots</button>
+        <button class="tab" data-tab="clients" role="tab">Clients</button>
       </nav>
 
       <section id="tab-overview" class="panel" role="tabpanel">
@@ -94,7 +98,45 @@
           <div id="entries-table"></div>
         </div>
       </section>
+
+      <section id="tab-clients" class="panel" role="tabpanel" hidden>
+        <div class="card">
+          <h2>Clients</h2>
+          <p class="muted">
+            Each machine has its own token, which can back up to and restore from one
+            repository. It cannot delete anything; only people signed in here can.
+          </p>
+          <div id="clients-table"></div>
+        </div>
+        <form class="card" id="client-form">
+          <h2>Add a machine</h2>
+          <div class="form-row">
+            <label class="field">
+              Name
+              <input id="client-name" type="text" placeholder="laptop" autocapitalize="none" required />
+            </label>
+            <label class="field">
+              Repository
+              <input id="client-repo" type="text" placeholder="same as the name" autocapitalize="none" />
+            </label>
+            <button type="submit" class="primary">Add</button>
+          </div>
+        </form>
+      </section>
     </main>
+
+    <dialog id="token-dialog">
+      <h2 id="token-title">Set up the client</h2>
+      <p>
+        Run this on the new machine. It contains the client's token, which is <b>not shown
+        again</b>.
+      </p>
+      <textarea id="token-command" readonly rows="6" aria-label="Setup command"></textarea>
+      <menu>
+        <button id="token-copy" type="button">Copy</button>
+        <button id="token-done" type="button" class="primary">Done</button>
+      </menu>
+    </dialog>
 
     <div id="toast" class="toast" hidden></div>
 

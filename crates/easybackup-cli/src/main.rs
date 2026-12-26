@@ -15,6 +15,7 @@ use easybackup_core::client::Trust;
 use easybackup_core::config::ClientConfig;
 use easybackup_core::manifest::EntryKind;
 use easybackup_core::pattern::PatternSet;
+use easybackup_core::protocol::{Identity, IdentityKind};
 use easybackup_core::restore::{self, RestoreOptions, RestoreProgress};
 use easybackup_core::tls::Fingerprint;
 use easybackup_core::util::{format_bytes, format_local_time, format_unix_time};
@@ -412,22 +413,28 @@ fn status(cli: &Cli) -> Result<()> {
     let info = client.info()?;
     println!("server       {}", client.base_url());
     println!("version      {} (protocol {})", info.version, info.protocol);
-    println!("auth         {}", if info.auth_required { "token required" } else { "open" });
+    let identity = client.whoami()?;
+    println!("access       {}", describe(&identity));
 
-    match client.stats() {
-        Ok(stats) => {
-            println!("repositories {}", stats.repos);
-            println!("snapshots    {}", stats.snapshots);
-            println!(
-                "stored       {} in {} chunks",
-                format_bytes(stats.object_bytes),
-                stats.objects
-            );
-        }
-        Err(error) if !info.auth_required => return Err(error.into()),
-        Err(error) => println!("totals       unavailable ({error})"),
+    // Totals cover every machine's backups, so only administrators get them.
+    if identity.admin {
+        let stats = client.stats()?;
+        println!("repositories {}", stats.repos);
+        println!("snapshots    {}", stats.snapshots);
+        println!("stored       {} in {} chunks", format_bytes(stats.object_bytes), stats.objects);
     }
     Ok(())
+}
+
+fn describe(identity: &Identity) -> String {
+    let name = identity.name.as_deref().unwrap_or("?");
+    match (identity.kind, &identity.repo) {
+        (IdentityKind::Anonymous, _) => "open to everyone".into(),
+        (IdentityKind::Token, _) => "full-access token".into(),
+        (IdentityKind::User, _) => format!("user {name}"),
+        (IdentityKind::Client, Some(repo)) => format!("client {name}, repository {repo}"),
+        (IdentityKind::Client, None) => format!("client {name}"),
+    }
 }
 
 fn repos(cli: &Cli) -> Result<()> {

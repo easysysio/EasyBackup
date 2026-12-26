@@ -5,11 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tower_http::trace::TraceLayer;
 
 use easybackup_server::api::{self, AppState};
 use easybackup_server::auth::{self, Auth};
+use easybackup_server::credentials::CredentialStore;
 use easybackup_server::serve::serve;
 use easybackup_server::store::Store;
 use easybackup_server::tls::{self, ServerTls};
@@ -26,19 +27,22 @@ const DEFAULT_MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
                   itself is a matter of copying that directory."
 )]
 struct Args {
-    /// Directory holding chunks and manifests.
-    #[arg(long, env = "EASYBACKUP_DATA", default_value = "./easybackup-data")]
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Directory holding chunks, manifests, users and clients.
+    #[arg(long, env = "EASYBACKUP_DATA", default_value = "./easybackup-data", global = true)]
     data: PathBuf,
 
     /// Address to listen on.
     #[arg(long, env = "EASYBACKUP_LISTEN", default_value = "0.0.0.0:8787")]
     listen: SocketAddr,
 
-    /// Access token clients must present. Repeat for several tokens.
+    /// Full-access token, for scripts. Machines should use `client add` instead.
     #[arg(long = "token", env = "EASYBACKUP_TOKENS", value_delimiter = ',')]
     tokens: Vec<String>,
 
-    /// File of access tokens, one per line; `#` starts a comment.
+    /// File of full-access tokens, one per line; `#` starts a comment.
     #[arg(long, env = "EASYBACKUP_TOKEN_FILE")]
     token_file: Option<PathBuf>,
 
@@ -66,7 +70,7 @@ struct Args {
     #[arg(long)]
     no_web: bool,
 
-    /// Print a freshly generated access token and exit.
+    /// Print a freshly generated token for use with --token, and exit.
     #[arg(long)]
     new_token: bool,
 
@@ -75,9 +79,64 @@ struct Args {
     fingerprint: bool,
 }
 
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Manage the people who can sign in to the web interface
+    User {
+        #[command(subcommand)]
+        action: UserAction,
+    },
+    /// Manage the machines that can store backups
+    Client {
+        #[command(subcommand)]
+        action: ClientAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UserAction {
+    /// Add a user; asks for the password
+    Add {
+        name: String,
+        /// Read the password from standard input instead of asking
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Change a user's password, which signs them out everywhere
+    Password {
+        name: String,
+        /// Read the password from standard input instead of asking
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Remove a user
+    Remove { name: String },
+    /// List the users
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum ClientAction {
+    /// Add a client and print its token, which cannot be shown again
+    Add {
+        name: String,
+        /// Repository it may use [default: the client's name]
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Revoke a client's token; its backups are kept
+    Remove { name: String },
+    /// List the clients
+    List,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+
+    if let Some(command) = &args.command {
+        return manage(&args, command);
+    }
 
     if args.new_token {
         println!("{}", auth::generate_token().context("could not generate a token")?);
@@ -97,20 +156,31 @@ async fn main() -> Result<()> {
         .init();
 
     let tokens = collect_tokens(&args)?;
-    if tokens.is_empty() && !args.allow_anonymous {
+    let auth = Auth::new(&args.data, tokens.clone(), args.allow_anonymous);
+    let credentials = auth.credentials.current()?;
+    if tokens.is_empty() && credentials.is_empty() && !args.allow_anonymous {
         anyhow::bail!(
-            "no access tokens configured.\n\n\
-             Generate one, and keep a copy for the clients:\n    \
-             easybackup-server --new-token\n\n\
-             Then start the server with it:\n    \
-             easybackup-server --token <token>\n\n\
+            "nobody can sign in yet.\n\n\
+             Create an account for yourself, then start the server again:\n    \
+             easybackup-server --data {data} user add <name>\n\n\
+             Sign in to its web page to add the machines you want to back up.\n\n\
              Or, if this server is only reachable from a trusted network, run it open:\n    \
              easybackup-server --allow-anonymous\n\n\
              Running it through cargo? The server's flags go after `--`:\n    \
-             cargo run -p easybackup-server -- --allow-anonymous"
+             cargo run -p easybackup-server -- --data {data} user add <name>",
+            data = args.data.display()
         );
     }
-    if tokens.is_empty() {
+    if !tokens.is_empty() {
+        tracing::warn!(
+            "{} full-access token(s) configured: any machine holding one can delete every backup",
+            tokens.len()
+        );
+    }
+    if args.allow_anonymous && !auth.is_open() {
+        tracing::warn!("--allow-anonymous has no effect: this server has users, clients or tokens");
+    }
+    if auth.is_open() {
         tracing::warn!(
             "running without authentication: anyone who can reach this port can read and write backups"
         );
@@ -119,16 +189,17 @@ async fn main() -> Result<()> {
     let store = Store::open(&args.data)
         .with_context(|| format!("could not open the data directory {}", args.data.display()))?;
     let data_dir = store.root().display().to_string();
+    let tls = if args.no_tls { None } else { Some(load_tls(&args)?) };
     let state = AppState {
         store: Arc::new(store),
-        auth: Arc::new(Auth::new(tokens.clone())),
+        auth: Arc::new(auth),
         max_chunk_bytes: args.max_chunk_bytes,
         serve_web: !args.no_web,
+        secure: tls.is_some(),
+        fingerprint: fingerprint_to_pin(&args, tls.as_ref()),
     };
 
     let app = api::router(state).layer(TraceLayer::new_for_http());
-
-    let tls = if args.no_tls { None } else { Some(load_tls(&args)?) };
 
     let listener = std::net::TcpListener::bind(args.listen)
         .with_context(|| format!("could not listen on {}", args.listen))?;
@@ -136,7 +207,8 @@ async fn main() -> Result<()> {
     tracing::info!(
         address = %format!("{}://{bound}", if tls.is_some() { "https" } else { "http" }),
         data = %data_dir,
-        tokens = tokens.len(),
+        users = credentials.users.len(),
+        clients = credentials.clients.len(),
         web = !args.no_web,
         "EasyBackup server ready"
     );
@@ -154,6 +226,75 @@ async fn main() -> Result<()> {
 
     tracing::info!("shut down cleanly");
     Ok(())
+}
+
+/// What clients have to pin. A supplied certificate is presumably signed by an
+/// authority and gets renewed, so pinning it would only cause trouble.
+fn fingerprint_to_pin(args: &Args, tls: Option<&ServerTls>) -> Option<String> {
+    tls.filter(|_| args.tls_cert.is_none()).map(|tls| tls.fingerprint.to_string())
+}
+
+fn manage(args: &Args, command: &Command) -> Result<()> {
+    let credentials = CredentialStore::new(&args.data);
+    match command {
+        Command::User { action } => match action {
+            UserAction::Add { name, password_stdin } => {
+                credentials.add_user(name, &read_password(*password_stdin)?)?;
+                println!("added {name}, who can now sign in to the web page");
+            }
+            UserAction::Password { name, password_stdin } => {
+                credentials.set_password(name, &read_password(*password_stdin)?)?;
+                println!("changed the password of {name}");
+            }
+            UserAction::Remove { name } => {
+                credentials.remove_user(name)?;
+                println!("removed {name}");
+            }
+            UserAction::List => {
+                for user in &credentials.current()?.users {
+                    println!("{}", user.name);
+                }
+            }
+        },
+        Command::Client { action } => match action {
+            ClientAction::Add { name, repo } => {
+                let repo = repo.as_deref().unwrap_or(name);
+                let (client, token) = credentials.add_client(name, repo)?;
+                // The token alone goes to standard output, so scripts can use it.
+                eprintln!(
+                    "added {}, which may store backups in repository `{}`. Its token, shown \
+                     only now:",
+                    client.name, client.repo
+                );
+                println!("{token}");
+            }
+            ClientAction::Remove { name } => {
+                credentials.remove_client(name)?;
+                println!("revoked {name}; its backups are still here");
+            }
+            ClientAction::List => {
+                for client in &credentials.current()?.clients {
+                    println!("{} (repository {})", client.name, client.repo);
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+fn read_password(from_stdin: bool) -> Result<String> {
+    if from_stdin {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).context("could not read the password")?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+    let password =
+        rpassword::prompt_password("Password: ").context("could not ask for the password")?;
+    let again = rpassword::prompt_password("Again: ").context("could not ask for the password")?;
+    if password != again {
+        anyhow::bail!("those are not the same");
+    }
+    Ok(password)
 }
 
 fn load_tls(args: &Args) -> Result<ServerTls> {

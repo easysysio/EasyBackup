@@ -20,6 +20,7 @@ path = "src/main.rs"
 easybackup-core.workspace = true
 
 anyhow.workspace = true
+argon2 = "0.6"
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 blake3.workspace = true
@@ -28,6 +29,7 @@ getrandom = "0.3"
 hex.workspace = true
 jiff.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rpassword = "8"
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

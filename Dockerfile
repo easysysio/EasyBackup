@@ -27,6 +27,6 @@ EXPOSE 8787
 ENV EASYBACKUP_DATA=/data \
     EASYBACKUP_LISTEN=0.0.0.0:8787
 
-# Pass a token with -e EASYBACKUP_TOKENS=... (generate one with
-# `docker run --rm easybackup-server --new-token`).
+# Before the first start, create an account in the same volume:
+#   docker run --rm -it -v easybackup-data:/data easybackup-server user add <name>
 ENTRYPOINT ["easybackup-server"]

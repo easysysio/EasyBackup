@@ -2,7 +2,7 @@
 #
 #   useradd --system --home /var/lib/easybackup --create-home easybackup
 #   install -m 0755 easybackup-server /usr/local/bin/
-#   install -m 0600 -o easybackup tokens /etc/easybackup/tokens
+#   easybackup-server --data /var/lib/easybackup user add <name>
 #   systemctl enable --now easybackup-server
 #   journalctl -u easybackup-server | grep fingerprint   # clients ask for this
 [Unit]
@@ -17,8 +17,7 @@ User=easybackup
 Group=easybackup
 ExecStart=/usr/local/bin/easybackup-server \
     --data /var/lib/easybackup \
-    --listen 0.0.0.0:8787 \
-    --token-file /etc/easybackup/tokens
+    --listen 0.0.0.0:8787
 Restart=on-failure
 RestartSec=5s
 

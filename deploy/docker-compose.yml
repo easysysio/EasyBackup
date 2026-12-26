@@ -1,10 +1,11 @@
 # Minimal deployment: one server, one volume.
 #
-#   docker compose run --rm easybackup --new-token   # generate a token
-#   EASYBACKUP_TOKENS=<token> docker compose up -d
+#   docker compose run --rm easybackup user add <name>   # your account
+#   docker compose up -d
 #
-# The server generates its own certificate in the volume. Clients need its
-# fingerprint, which is in the log and also printed by:
+# Then sign in at https://localhost:8787 and add your machines under Clients.
+#
+# The server generates its own certificate in the volume. To see its fingerprint:
 #
 #   docker compose exec easybackup easybackup-server --fingerprint
 services:
@@ -15,8 +16,6 @@ services:
     restart: unless-stopped
     ports:
       - "8787:8787"
-    environment:
-      EASYBACKUP_TOKENS: ${EASYBACKUP_TOKENS:?set EASYBACKUP_TOKENS to one or more comma-separated tokens}
     volumes:
       - easybackup-data:/data
 

@@ -11,7 +11,7 @@ use easybackup_core::client::Trust;
 use easybackup_core::config::{BackupJob, ClientConfig};
 use easybackup_core::manifest::{EntryKind, Snapshot, SnapshotSummary};
 use easybackup_core::pattern::PatternSet;
-use easybackup_core::protocol::{ServerInfo, ServerStats};
+use easybackup_core::protocol::{Identity, ServerInfo, ServerStats};
 use easybackup_core::restore::RestoreOptions;
 use easybackup_core::schedule::Schedule;
 use easybackup_core::service::{Scope, Service};
@@ -74,6 +74,7 @@ pub struct App {
     allow_http: bool,
     client: Option<Client>,
     info: Option<ServerInfo>,
+    identity: Option<Identity>,
     stats: Option<ServerStats>,
 
     // Backup form
@@ -121,6 +122,7 @@ impl App {
             allow_http: config.allow_http,
             client: None,
             info: None,
+            identity: None,
             stats: None,
             source: String::new(),
             tags: String::new(),
@@ -210,6 +212,11 @@ impl App {
         self.message = Some((message, false));
     }
 
+    /// Machines may back up and restore; deleting is for administrators.
+    fn may_delete(&self) -> bool {
+        self.identity.as_ref().is_none_or(|identity| identity.admin)
+    }
+
     fn repo_name(&self) -> Option<String> {
         let repo = self.repo.trim();
         (!repo.is_empty()).then(|| repo.to_string())
@@ -218,16 +225,22 @@ impl App {
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.1.try_recv() {
             match event {
-                Event::Connected(info, stats) => {
-                    let summary = format!(
-                        "connected to {} {} — {} snapshots, {} stored",
-                        info.name,
-                        info.version,
-                        stats.snapshots,
-                        format_bytes(stats.object_bytes)
-                    );
+                Event::Connected(info, identity, stats) => {
+                    let mut summary = format!("connected to {} {}", info.name, info.version);
+                    if let Some(stats) = &stats {
+                        summary.push_str(&format!(
+                            " — {} snapshots, {} stored",
+                            stats.snapshots,
+                            format_bytes(stats.object_bytes)
+                        ));
+                    }
+                    // A client's token says which repository it is for.
+                    if let Some(repo) = &identity.repo {
+                        self.repo = repo.clone();
+                    }
                     self.info = Some(*info);
-                    self.stats = Some(*stats);
+                    self.identity = Some(*identity);
+                    self.stats = stats;
                     self.note(summary);
                     if self.repo_name().is_some() {
                         self.start(Job::ListSnapshots { repo: self.repo_name() }, Some(ctx));
@@ -798,6 +811,7 @@ impl App {
             return;
         }
 
+        let may_delete = self.may_delete();
         let mut load: Option<(String, String)> = None;
         let mut forget: Option<(String, String, String)> = None;
 
@@ -820,7 +834,7 @@ impl App {
                     ui.label(format_bytes(snapshot.stats.total_bytes));
                     ui.horizontal(|ui| {
                         ui.label(elide(&snapshot.root, 48)).on_hover_text(&snapshot.root);
-                        if ui.small_button("Forget").clicked() {
+                        if may_delete && ui.small_button("Forget").clicked() {
                             forget = Some((
                                 snapshot.repo.clone(),
                                 snapshot.id.clone(),
@@ -998,8 +1012,14 @@ impl App {
                     ui.label("Version");
                     ui.label(format!("{} (protocol {})", info.version, info.protocol));
                     ui.end_row();
-                    ui.label("Authentication");
-                    ui.label(if info.auth_required { "token required" } else { "open" });
+                    ui.label("Access");
+                    ui.label(match &self.identity {
+                        Some(Identity { name: Some(name), admin: false, .. }) => {
+                            format!("as {name}: back up and restore")
+                        }
+                        Some(_) if info.auth_required => "full".into(),
+                        _ => "open to everyone".into(),
+                    });
                     ui.end_row();
                     if let Some(stats) = stats {
                         ui.label("Repositories");
@@ -1024,6 +1044,15 @@ impl App {
         }
 
         ui.add_space(10.0);
+        if !self.may_delete() {
+            ui.label(
+                egui::RichText::new(
+                    "Deleting snapshots and freeing space is done from the server's web page.",
+                )
+                .weak(),
+            );
+            return;
+        }
         if ui
             .add_enabled(self.busy.is_none(), egui::Button::new("Collect garbage"))
             .on_hover_text("Delete chunks that no snapshot references any more")

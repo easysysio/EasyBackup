@@ -285,6 +285,37 @@ select {
   padding: 0.4rem 0.6rem;
 }
 
+label.field {
+  display: grid;
+  gap: 0.25rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.form-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem;
+}
+
+code,
+textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+}
+
+textarea {
+  width: 100%;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 0.6rem;
+  resize: vertical;
+  word-break: break-all;
+}
+
 label.inline {
   display: inline-flex;
   align-items: center;
@@ -322,6 +353,11 @@ dialog {
   padding: 1.25rem;
 }
 
+#token-dialog {
+  width: min(44rem, 92vw);
+  max-width: none;
+}
+
 dialog::backdrop {
   background: rgb(0 0 0 / 45%);
 }
@@ -332,8 +368,4 @@ dialog menu {
   gap: 0.5rem;
   margin: 1rem 0 0;
   padding: 0;
-}
-
-.busy {
-  cursor: progress;
 }

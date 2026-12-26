@@ -12,7 +12,7 @@ use easybackup_core::agent::{self, ClientFiles};
 use easybackup_core::backup::{self, BackupOptions, BackupOutcome, Progress};
 use easybackup_core::client::Client;
 use easybackup_core::manifest::{Snapshot, SnapshotSummary};
-use easybackup_core::protocol::{GcReport, ServerInfo, ServerStats};
+use easybackup_core::protocol::{GcReport, Identity, ServerInfo, ServerStats};
 use easybackup_core::restore::{self, RestoreOptions, RestoreOutcome, RestoreProgress};
 use easybackup_core::service::{Scope, Service};
 use easybackup_core::tls::Fingerprint;
@@ -69,7 +69,8 @@ impl Job {
 
 /// A result or progress report from the worker.
 pub enum Event {
-    Connected(Box<ServerInfo>, Box<ServerStats>),
+    /// Storage totals are for administrators only.
+    Connected(Box<ServerInfo>, Box<Identity>, Option<ServerStats>),
     Snapshots(Vec<SnapshotSummary>),
     Snapshot(Box<Snapshot>),
     Progress {
@@ -116,8 +117,9 @@ fn execute(job: Job, client: &Client, send: &impl Fn(Event)) -> Result<(), Error
     match job {
         Job::Connect => {
             let info = client.info()?;
-            let stats = client.stats()?;
-            send(Event::Connected(Box::new(info), Box::new(stats)));
+            let identity = client.whoami()?;
+            let stats = if identity.admin { Some(client.stats()?) } else { None };
+            send(Event::Connected(Box::new(info), Box::new(identity), stats));
         }
         Job::ListSnapshots { repo } => {
             let snapshots = client.snapshots(repo.as_deref())?;
@@ -165,7 +167,7 @@ fn execute(job: Job, client: &Client, send: &impl Fn(Event)) -> Result<(), Error
         }
         Job::InstallAgent { files } => {
             // Better to fail here than quietly in the agent's log.
-            client.stats()?;
+            client.whoami()?;
             Service::new(&files.config, Scope::User)?.install()?;
             send(Event::AgentChanged("the background agent is installed and running".into()));
         }

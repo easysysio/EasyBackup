@@ -9,15 +9,27 @@ without thinking hard.
 
 ## Authentication
 
-Every endpoint except `GET /v1/info` requires a bearer token when the server was
-started with one:
+Every endpoint except `GET /v1/info` and `/v1/session` requires credentials,
+unless the server was deliberately started without any. Machines send a token:
 
 ```
 Authorization: Bearer <token>
 ```
 
-A missing or unrecognised token returns `401` with `{"error": "..."}`. Tokens are
-not scoped: any valid token can act on any repository.
+- A **client token** belongs to one machine and one repository. It can use the
+  repository's routes except `DELETE`, and the chunk routes. `/v1/repos` and
+  `/v1/snapshots` list only that repository.
+- A **full-access token**, configured when the server starts, can do everything.
+
+Browsers `POST /v1/session` with `{"username": "…", "password": "…"}` and get an
+`HttpOnly` cookie. Requests other than `GET` that rely on the cookie must also
+carry an `X-EasyBackup` header with any value, which other web sites cannot add.
+`DELETE /v1/session` signs out. Too many failed attempts answer `429`.
+
+`GET /v1/whoami` tells a caller what it is: `{"kind": "client", "name": "laptop",
+"repo": "laptop", "admin": false}`; `kind` is `client`, `user`, `token` or
+`anonymous`. Missing or unrecognised credentials answer `401`; valid ones that do
+not allow the request answer `403`.
 
 A client must establish that it is talking to the right server *before* sending
 the token. Servers usually have a self-signed certificate, so besides normal
@@ -41,7 +53,13 @@ whatever name it carries, and refuse any other.
 | --- | --- | --- | --- |
 | `GET` | `/v1/info` | — | `ServerInfo`; unauthenticated |
 | `GET` | `/v1/repos` | — | `RepoInfo[]` |
-| `GET` | `/v1/stats` | — | `ServerStats` |
+| `GET` | `/v1/whoami` | — | `Identity` |
+| `POST` | `/v1/session` | name and password | `Identity`, and a cookie; unauthenticated |
+| `DELETE` | `/v1/session` | — | `204` |
+| `GET` | `/v1/clients` | — | `ClientInfo[]`; administrators |
+| `POST` | `/v1/clients` | `{"name": "…", "repo": "…"}` | `201` with the token, shown only here; administrators |
+| `DELETE` | `/v1/clients/{name}` | — | `204`; administrators |
+| `GET` | `/v1/stats` | — | `ServerStats`; administrators |
 | `POST` | `/v1/repos/{repo}/chunks/missing` | `{"hashes": [...]}` | `{"missing": [...]}` |
 | `PUT` | `/v1/chunks/{hash}` | raw chunk bytes | `201` stored, `200` already present |
 | `GET` | `/v1/chunks/{hash}` | — | raw chunk bytes |
@@ -49,9 +67,9 @@ whatever name it carries, and refuse any other.
 | `POST` | `/v1/repos/{repo}/snapshots` | `Snapshot` | `201` with the stored `SnapshotSummary` |
 | `GET` | `/v1/repos/{repo}/snapshots` | — | `SnapshotSummary[]`, newest first |
 | `GET` | `/v1/repos/{repo}/snapshots/{id}` | — | `Snapshot` |
-| `DELETE` | `/v1/repos/{repo}/snapshots/{id}` | — | `204` |
+| `DELETE` | `/v1/repos/{repo}/snapshots/{id}` | — | `204`; administrators |
 | `GET` | `/v1/repos/{repo}/snapshots/{id}/file?path=…` | — | one file, reassembled and streamed |
-| `POST` | `/v1/maintenance/gc` | — | `GcReport` |
+| `POST` | `/v1/maintenance/gc` | — | `GcReport`; administrators |
 
 At most 10 000 hashes may be asked about in one `chunks/missing` call. Chunk
 uploads are limited to the server's `max_chunk_bytes` (8 MiB by default, reported

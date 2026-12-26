@@ -1,7 +1,7 @@
 //! Running the router on a socket, with or without TLS.
 
 use std::future::Future;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::time::Duration;
 
 use axum::Router;
@@ -26,7 +26,7 @@ pub async fn serve(
         trigger.graceful_shutdown(Some(SHUTDOWN_GRACE));
     });
 
-    let service = app.into_make_service();
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
     match tls {
         Some(tls) => {
             let config = axum_server::tls_rustls::RustlsConfig::from_config(tls.config.clone());

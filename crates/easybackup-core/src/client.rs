@@ -16,8 +16,8 @@ use crate::manifest::{
     PROTOCOL_VERSION, Snapshot, SnapshotSummary, validate_hash, validate_repo_name,
 };
 use crate::protocol::{
-    ErrorBody, GcReport, MissingChunksRequest, MissingChunksResponse, RepoInfo, ServerInfo,
-    ServerStats,
+    ErrorBody, GcReport, Identity, MissingChunksRequest, MissingChunksResponse, RepoInfo,
+    ServerInfo, ServerStats,
 };
 use crate::tls::{Fingerprint, Observed, TlsConnector};
 
@@ -96,6 +96,22 @@ impl Client {
             )));
         }
         Ok(info)
+    }
+
+    /// Who the server takes this client to be.
+    pub fn whoami(&self) -> Result<Identity> {
+        self.get_json("/v1/whoami")
+    }
+
+    /// Checks that the server accepts this client's token for `repo`.
+    pub fn check_access(&self, repo: &str) -> Result<()> {
+        validate_repo_name(repo)?;
+        match self.whoami()?.repo {
+            Some(own) if own != repo => Err(Error::Config(format!(
+                "this machine's token is for repository `{own}`, not `{repo}`"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     pub fn repos(&self) -> Result<Vec<RepoInfo>> {
@@ -223,7 +239,7 @@ impl Client {
         })
     }
 
-    /// Deletes chunks that no snapshot references any more.
+    /// Deletes chunks that no snapshot references any more. Administrators only.
     pub fn collect_garbage(&self) -> Result<GcReport> {
         let url = self.url("/v1/maintenance/gc");
         let res = self

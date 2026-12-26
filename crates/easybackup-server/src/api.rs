@@ -1,24 +1,32 @@
 //! HTTP surface. See `easybackup_core::protocol` for the route table.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Path, Query, State,
+};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router, middleware};
 use easybackup_core::manifest::{EntryKind, PROTOCOL_VERSION, Snapshot, SnapshotSummary};
 use easybackup_core::protocol::{
-    ErrorBody, GcReport, MissingChunksRequest, MissingChunksResponse, RepoInfo, ServerInfo,
-    ServerStats,
+    ClientInfo, ErrorBody, GcReport, Identity, MissingChunksRequest, MissingChunksResponse,
+    NewClientRequest, NewClientResponse, RepoInfo, ServerInfo, ServerStats, SignInRequest,
 };
 
-use crate::auth::Auth;
+use crate::auth::{Auth, Principal, Refusal, SESSION_COOKIE, SignInError};
+use crate::credentials::CredentialError;
 use crate::store::{Store, StoreError};
 
 /// Manifests of very large trees are big, but not unbounded.
 const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+/// Names and passwords are not.
+const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -27,6 +35,10 @@ pub struct AppState {
     pub max_chunk_bytes: usize,
     /// Serve the browser interface at `/`.
     pub serve_web: bool,
+    /// Whether this process speaks TLS itself.
+    pub secure: bool,
+    /// Certificate fingerprint new clients should pin, for a generated one.
+    pub fingerprint: Option<String>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -40,7 +52,13 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/repos/{repo}/snapshots", get(list_snapshots).post(create_snapshot))
         .layer(DefaultBodyLimit::max(MAX_MANIFEST_BYTES));
 
+    let clients = Router::new()
+        .route("/v1/clients", get(list_clients).post(add_client))
+        .route("/v1/clients/{name}", axum::routing::delete(remove_client))
+        .layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES));
+
     let rest = Router::new()
+        .route("/v1/whoami", get(whoami))
         .route("/v1/repos", get(list_repos))
         .route("/v1/stats", get(stats))
         .route("/v1/snapshots", get(list_all_snapshots))
@@ -51,18 +69,23 @@ pub fn router(state: AppState) -> Router {
 
     let protected = chunks
         .merge(manifests)
+        .merge(clients)
         .merge(rest)
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
 
     let mut router = Router::new()
         // Unauthenticated so that health checks and `easybackup status` can
         // reach it; it exposes nothing but the version and protocol.
         .route("/v1/info", get(info))
+        .route(
+            "/v1/session",
+            post(sign_in).delete(sign_out).layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES)),
+        )
         .merge(protected);
 
     if state.serve_web {
         // The page itself is public; everything it displays is fetched from the
-        // API with a token the visitor provides.
+        // API once the visitor has signed in.
         router = router
             .route("/", get(web_index))
             .route("/app.js", get(web_script))
@@ -74,17 +97,74 @@ pub fn router(state: AppState) -> Router {
     router.with_state(state)
 }
 
-async fn require_token(
+/// Identifies the caller, and keeps clients inside their own repository.
+///
+/// The repository check covers every route with a `{repo}` in it, so a new one
+/// cannot forget it. Handlers for administrators ask for an [`Admin`].
+async fn authorize(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    request: axum::extract::Request,
+    Path(params): Path<HashMap<String, String>>,
+    mut request: axum::extract::Request,
     next: middleware::Next,
 ) -> Result<Response, ApiError> {
-    let header = headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok());
-    if state.auth.accepts(header) {
-        Ok(next.run(request).await)
-    } else {
-        Err(ApiError(StatusCode::UNAUTHORIZED, "a valid access token is required".into()))
+    let principal =
+        state.auth.authenticate(request.method(), request.headers()).map_err(|refusal| {
+            match refusal {
+                Refusal::Unauthenticated => ApiError(
+                    StatusCode::UNAUTHORIZED,
+                    "sign in, or present a valid access token".into(),
+                ),
+                Refusal::Forged => ApiError(
+                    StatusCode::FORBIDDEN,
+                    "this request did not come from the EasyBackup web interface".into(),
+                ),
+                Refusal::Unavailable => ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the server cannot read its list of users and clients".into(),
+                ),
+            }
+        })?;
+    if let Some(repo) = params.get("repo")
+        && !principal.may_use(repo)
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{principal} may only use repository `{}`, not `{repo}`",
+                principal.repo().unwrap_or_default()
+            ),
+        ));
+    }
+    request.extensions_mut().insert(principal);
+
+    let mut response = next.run(request).await;
+    // Backups, listings and new tokens have no business in a browser's cache.
+    response
+        .headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+/// Extracted by handlers that only administrators may reach.
+struct Admin(Principal);
+
+impl<S: Send + Sync> FromRequestParts<S> for Admin {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, ApiError> {
+        match parts.extensions.get::<Principal>() {
+            Some(principal) if principal.is_admin() => Ok(Admin(principal.clone())),
+            Some(principal) => Err(ApiError(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{principal} may back up and restore, but not do this; \
+                     sign in to the web interface instead"
+                ),
+            )),
+            // The route was added outside the `authorize` layer.
+            None => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())),
+        }
     }
 }
 
@@ -102,8 +182,22 @@ async fn web_styles() -> impl IntoResponse {
 }
 
 fn web_asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
-    // No caching: an upgraded server must not be driven by a stale page.
-    ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-cache")], body)
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            // An upgraded server must not be driven by a stale page.
+            (header::CACHE_CONTROL, "no-cache"),
+            // Only what this server sends may run, and nobody may frame it.
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; \
+                 connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        body,
+    )
 }
 
 async fn web_disabled() -> impl IntoResponse {
@@ -118,23 +212,127 @@ async fn info(State(state): State<AppState>) -> Json<ServerInfo> {
         name: "easybackup-server".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         protocol: PROTOCOL_VERSION,
-        auth_required: state.auth.is_required(),
+        auth_required: !state.auth.is_open(),
+        has_users: state.auth.credentials.current().is_ok_and(|c| !c.users.is_empty()),
         max_chunk_bytes: state.max_chunk_bytes as u64,
     })
 }
 
-async fn list_repos(State(state): State<AppState>) -> Result<Json<Vec<RepoInfo>>, ApiError> {
-    blocking(state, |store| store.repos()).await.map(Json)
+async fn whoami(Extension(principal): Extension<Principal>) -> Json<Identity> {
+    Json(principal.identity())
 }
 
-async fn stats(State(state): State<AppState>) -> Result<Json<ServerStats>, ApiError> {
+async fn sign_in(
+    State(state): State<AppState>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(request): Json<SignInRequest>,
+) -> Result<Response, ApiError> {
+    let result = state.auth.sign_in(address.ip(), &request.username, request.password).await;
+    let (token, principal) = match result {
+        Ok(session) => session,
+        Err(SignInError::WrongPassword) => {
+            // Not the name: people type passwords into the wrong box.
+            tracing::warn!(address = %address.ip(), "failed sign-in");
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "wrong name or password".into()));
+        }
+        Err(SignInError::TooManyAttempts { retry_after }) => {
+            tracing::warn!(address = %address.ip(), "sign-in blocked after too many attempts");
+            let minutes = retry_after.as_secs().div_ceil(60).max(1);
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("too many attempts; try again in {minutes} minute(s)"),
+            ));
+        }
+        Err(SignInError::Unavailable) => {
+            return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()));
+        }
+    };
+    tracing::info!(address = %address.ip(), "{principal} signed in");
+    let cookie = session_cookie(&token, is_https(&state, &headers));
+    Ok(([(header::SET_COOKIE, cookie), no_store()], Json(principal.identity())).into_response())
+}
+
+async fn sign_out(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    state.auth.sign_out(&headers);
+    let expired = session_cookie("", is_https(&state, &headers)) + "; Max-Age=0";
+    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, expired), no_store()])
+}
+
+fn no_store() -> (header::HeaderName, String) {
+    (header::CACHE_CONTROL, "no-store".into())
+}
+
+/// Whether the browser is using HTTPS, here or at a proxy in front of us.
+fn is_https(state: &AppState, headers: &HeaderMap) -> bool {
+    state.secure || headers.get("x-forwarded-proto").is_some_and(|proto| proto == "https")
+}
+
+/// Out of reach of scripts, and not sent along by links from other sites.
+fn session_cookie(value: &str, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict{secure}")
+}
+
+async fn list_clients(
+    State(state): State<AppState>,
+    _: Admin,
+) -> Result<Json<Vec<ClientInfo>>, ApiError> {
+    Ok(Json(state.auth.clients()?))
+}
+
+async fn add_client(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Json(request): Json<NewClientRequest>,
+) -> Result<(StatusCode, Json<NewClientResponse>), ApiError> {
+    let repo = request.repo.filter(|repo| !repo.is_empty()).unwrap_or(request.name.clone());
+    let auth = state.auth.clone();
+    let (client, token) =
+        off_thread(move || auth.credentials.add_client(&request.name, &repo)).await??;
+    tracing::info!(client = %client.name, repo = %client.repo, "client added by {admin}");
+    let client = ClientInfo {
+        name: client.name,
+        repo: client.repo,
+        created_at: client.created_at,
+        last_seen: None,
+    };
+    let fingerprint = state.fingerprint.clone();
+    Ok((StatusCode::CREATED, Json(NewClientResponse { client, token, fingerprint })))
+}
+
+async fn remove_client(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let auth = state.auth.clone();
+    let removed = name.clone();
+    off_thread(move || auth.credentials.remove_client(&removed)).await??;
+    tracing::info!(client = %name, "client revoked by {admin}");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_repos(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Vec<RepoInfo>>, ApiError> {
+    let mut repos = blocking(state, |store| store.repos()).await?;
+    repos.retain(|repo| principal.may_use(&repo.name));
+    Ok(Json(repos))
+}
+
+async fn stats(State(state): State<AppState>, _: Admin) -> Result<Json<ServerStats>, ApiError> {
     blocking(state, |store| store.stats()).await.map(Json)
 }
 
 async fn list_all_snapshots(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<SnapshotSummary>>, ApiError> {
-    blocking(state, |store| store.list_all_snapshots()).await.map(Json)
+    let mut snapshots = blocking(state, |store| store.list_all_snapshots()).await?;
+    snapshots.retain(|snapshot| principal.may_use(&snapshot.repo));
+    Ok(Json(snapshots))
 }
 
 async fn list_snapshots(
@@ -295,18 +493,24 @@ fn content_disposition(name: &str) -> String {
 
 async fn delete_snapshot(
     State(state): State<AppState>,
+    Admin(admin): Admin,
     Path((repo, id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    blocking(state, move |store| store.delete_snapshot(&repo, &id)).await?;
+    let (in_repo, deleted) = (repo.clone(), id.clone());
+    blocking(state, move |store| store.delete_snapshot(&in_repo, &deleted)).await?;
+    tracing::info!(repo, snapshot = id, "snapshot deleted by {admin}");
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn collect_garbage(State(state): State<AppState>) -> Result<Json<GcReport>, ApiError> {
+async fn collect_garbage(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+) -> Result<Json<GcReport>, ApiError> {
     let report = blocking(state, |store| store.collect_garbage()).await?;
     tracing::info!(
         removed = report.removed_objects,
         freed_bytes = report.freed_bytes,
-        "garbage collection finished"
+        "garbage collection by {admin} finished"
     );
     Ok(Json(report))
 }
@@ -318,13 +522,16 @@ where
     F: FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
 {
     let store = state.store.clone();
-    match tokio::task::spawn_blocking(move || operation(&store)).await {
-        Ok(result) => result.map_err(ApiError::from),
-        Err(error) => {
-            tracing::error!(%error, "storage task panicked");
-            Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()))
-        }
-    }
+    off_thread(move || operation(&store)).await?.map_err(ApiError::from)
+}
+
+async fn off_thread<T: Send + 'static>(
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(operation).await.map_err(|error| {
+        tracing::error!(%error, "background task panicked");
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+    })
 }
 
 pub struct ApiError(StatusCode, String);
@@ -348,6 +555,21 @@ impl From<StoreError> for ApiError {
                 ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal storage error".into())
             }
         }
+    }
+}
+
+impl From<CredentialError> for ApiError {
+    fn from(error: CredentialError) -> Self {
+        let status = match &error {
+            CredentialError::Invalid(_) => StatusCode::BAD_REQUEST,
+            CredentialError::Exists(_) => StatusCode::CONFLICT,
+            CredentialError::NotFound(_) => StatusCode::NOT_FOUND,
+            CredentialError::Io { .. } => {
+                tracing::error!(%error, "could not change the credentials");
+                return ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into());
+            }
+        };
+        ApiError(status, error.to_string())
     }
 }
 

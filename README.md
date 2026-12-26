@@ -54,14 +54,14 @@ cargo build --release
 
 ### 1. Start the server
 
-Generate an access token, then run the server with it:
+Create an account for yourself, then run the server:
 
 ```bash
-./target/release/easybackup-server --new-token
+./target/release/easybackup-server --data /var/lib/easybackup user add <name>
 ```
 
 ```bash
-./target/release/easybackup-server --data /var/lib/easybackup --token <token>
+./target/release/easybackup-server --data /var/lib/easybackup
 ```
 
 It listens on `0.0.0.0:8787` by default, and serves its web interface there.
@@ -76,20 +76,32 @@ If you have a certificate from a public authority, pass `--tls-cert` and
 `--tls-key` (PEM) instead and clients need no fingerprint; restart the server
 after renewing it. Behind a reverse proxy that adds TLS, use `--no-tls`.
 
-To run it without any token — only sensible on a trusted network — pass
+To run it without any sign-in — only sensible on a trusted network — pass
 `--allow-anonymous`; to serve the API without the web interface, pass `--no-web`.
 
-With Docker instead:
+With Docker instead, creating the account first:
+
+```bash
+docker compose -f deploy/docker-compose.yml run --rm easybackup user add <name>
+```
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
-### 2. Point a client at it
+### 2. Add a client
+
+Sign in to the server's web page, open **Clients**, and add the machine by name.
+You get one command to run on it, which sets the server's address, the
+repository, the certificate to trust and the machine's own token:
 
 ```bash
-easybackup config set --server https://backup.lan:8787 --token <token> --repo laptop
+easybackup config set --server https://backup.lan:8787 --repo laptop --fingerprint <fingerprint> --token <token>
 ```
+
+To do it without a browser, `easybackup-server --data … client add laptop` prints
+a token on the server. Leave out `--fingerprint` to compare certificates by hand
+instead:
 
 ```bash
 easybackup trust
@@ -102,8 +114,8 @@ and say so rather than carry on.
 
 Settings land in a config file (`easybackup config path` prints where), and the
 token is written with owner-only permissions. `EASYBACKUP_SERVER`,
-`EASYBACKUP_TOKEN`, `EASYBACKUP_FINGERPRINT` and `EASYBACKUP_REPO` override the file, and the `--server`,
-`--token` and `--repo` flags override both.
+`EASYBACKUP_TOKEN`, `EASYBACKUP_FINGERPRINT` and `EASYBACKUP_REPO` override the
+file, and the `--server`, `--token` and `--repo` flags override both.
 
 ### 3. Back up
 
@@ -171,8 +183,7 @@ as root or SYSTEM from boot, use the machine-wide config file by adding
 `--system` to *every* command, from an administrator shell:
 
 ```bash
-sudo easybackup --system config set --server https://backup.lan:8787 --token <token> --repo web1
-sudo easybackup --system trust
+sudo easybackup --system config set --server https://backup.lan:8787 --repo web1 --fingerprint <fingerprint> --token <token>
 sudo easybackup --system job add etc /etc --schedule "daily 02:00"
 sudo easybackup --system agent install
 ```
@@ -229,16 +240,43 @@ the way it does in `.gitignore`.
 collection spares any chunk a backup used in the last day, so it is safe to run
 while another machine is mid-backup.
 
+## People and machines
+
+| | Signs in with | Can do |
+| --- | --- | --- |
+| **User** — a person | name and password, on the web page | Everything: browse, download, delete snapshots, collect garbage, add and revoke clients |
+| **Client** — a machine | its own token, kept in its config file | Back up to and restore from *one* repository. It cannot delete anything or see other repositories |
+
+So malware on a client can add backups, but cannot destroy the ones already
+there. Losing a machine means revoking one client; nothing else changes.
+
+```
+easybackup-server user add|password|remove|list      People
+easybackup-server client add|remove|list             Machines
+```
+
+Pass these the same `--data` directory the server uses. They work while it is
+running, and take effect at once. Several machines can share a repository: add
+each as its own client with the same `--repo`.
+
+Deleting snapshots is done on the web page, so `easybackup forget` and
+`easybackup gc` are refused with a client's token. For scripts that need them,
+start the server with a full-access token (`--new-token` prints one; `--token`,
+`--token-file` or `EASYBACKUP_TOKENS` set it) and never put it on a machine that
+only needs to back up.
+
 ## Web interface
 
-Open the server's address in a browser: `https://backup.lan:8787`. Paste an
-access token once and it stays in that browser. With the generated certificate
+Open the server's address in a browser: `https://backup.lan:8787`, and
+sign in with your name and password. A session ends after two hours without use,
+or twelve in all. With the generated certificate
 the browser warns that it does not know the server; compare the SHA-256
 fingerprint in its certificate details before continuing.
 
-The page has three tabs: **Overview** (storage totals and garbage collection),
-**Repositories**, and **Snapshots** (browse a snapshot's contents, filter it,
-download individual files, forget a snapshot). Downloading a file asks the
+The page has four tabs: **Overview** (storage totals and garbage collection),
+**Repositories**, **Snapshots** (browse a snapshot's contents, filter it,
+download individual files, forget a snapshot), and **Clients** (add and revoke
+machines, and see when each was last heard from). Downloading a file asks the
 server to reassemble it from its chunks, so nothing needs to be installed on the
 machine you are sitting at.
 
@@ -272,6 +310,7 @@ Everything the server owns lives under one directory:
 <data>/repos/<repo>/index/<id>.json            summaries, for fast listings
 <data>/tmp/                                    staging for atomic writes
 <data>/tls/                                    generated certificate and private key
+<data>/auth/credentials.json                   users and clients, as hashes
 ```
 
 Backing up the server itself means copying that directory. Chunk files are
@@ -285,21 +324,22 @@ for the endpoints, the manifest schema and what a third-party client has to do.
 
 ## Security
 
-- **The web interface** keeps its token in the browser's `localStorage` and
-  sends it as a bearer token, the same way the CLI does. On a shared computer,
-  use "Sign out" — or `--no-web`.
+- **Passwords** are stored as Argon2id hashes. After 10 failed sign-ins an
+  address has to wait up to 15 minutes. Behind a reverse proxy everybody shares
+  the proxy's address, so rate-limit there instead.
+- **Web sessions** use a cookie that scripts cannot read and other sites cannot
+  use. Signing out, changing the password or removing the user ends them.
 - **Transport.** TLS 1.2 or 1.3. A client accepts either a publicly signed
   certificate for the server's name, or exactly the one whose fingerprint you
   confirmed — checked before the token is sent. Plain `http://` is refused
   except to the same machine, unless you `config set --allow-http true`.
 - **The server's private key** is in `<data>/tls/`, readable by its owner only.
   Copies of the data directory contain it, so protect them the same way.
-- **Tokens.** Any valid token can read and write every repository — tokens
-  separate "who may talk to this server" from the outside world, not one client
-  from another. Give each machine its own token so you can revoke one of them.
+- **Tokens** are random, stored only as hashes, and limited to one repository.
 - **Shared storage.** Every repository draws on one pool of chunks, which is
-  what makes deduplication work across machines. It also means a client can
-  discover whether a particular chunk is already stored.
+  what makes deduplication work across machines. It also means a client that
+  knows a chunk's hash can tell whether it is stored, and fetch it. Knowing the
+  hash takes having had the contents, or a snapshot that lists it.
 - **At rest.** Chunks are stored as-is. There is no client-side encryption yet,
   so anyone who can read the data directory can read the backups. Use an
   encrypted filesystem underneath if that matters.
@@ -366,15 +406,15 @@ anything you cannot afford to lose.
 
 **Access control**
 
-- **One token, full access.** Any valid token can read, write and delete in
-  every repository, and can run garbage collection. There are no users, roles
-  or per-repository scopes. Separate tokens exist so you can revoke one machine,
-  not so you can limit one.
+- **No roles.** Every user is an administrator who can see every machine's
+  files, and passwords are the only factor: no two-factor or single sign-on.
+- **A client can still add.** It cannot delete, but a hacked one can fill the
+  disk or store worthless snapshots beside the good ones.
 - **Repositories share one object store.** Deduplication spans every
   repository, so two machines backing up the same file store it once — and a
   client can tell whether a given chunk already exists on the server.
-- **No rate limits, no quotas, no audit log.** Put the server on a network you
-  trust, or behind something that provides them.
+- **No quotas, and no audit log** beyond the server's ordinary log, which does
+  record sign-ins, deletions and clients being added or revoked.
 
 **What a snapshot records**
 

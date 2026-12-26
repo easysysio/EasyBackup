@@ -15,6 +15,7 @@ use easybackup_core::chunker::ChunkConfig;
 use easybackup_core::client::{Client, Trust};
 use easybackup_core::config::{BackupJob, ClientConfig};
 use easybackup_core::pattern::PatternSet;
+use easybackup_core::protocol::{IdentityKind, NewClientResponse};
 use easybackup_core::restore::{self, RestoreOptions};
 use easybackup_server::api::{self, AppState};
 use easybackup_server::auth::Auth;
@@ -28,6 +29,7 @@ const TOKEN: &str = "test-token";
 struct TestServer {
     address: SocketAddr,
     tls: Option<ServerTls>,
+    auth: Arc<Auth>,
     _data: tempfile::TempDir,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -41,12 +43,15 @@ impl TestServer {
     fn start_with(serve_web: bool, secure: bool) -> Self {
         let data = tempfile::tempdir().expect("temp dir");
         let tls = secure.then(|| ServerTls::load_or_generate(data.path()).expect("certificate"));
+        let auth = Arc::new(Auth::new(data.path(), [TOKEN.to_string()], false));
         let store = Store::open(data.path()).expect("open store");
         let state = AppState {
             store: Arc::new(store),
-            auth: Arc::new(Auth::new([TOKEN.to_string()])),
+            auth: auth.clone(),
             max_chunk_bytes: 8 * 1024 * 1024,
             serve_web,
+            secure,
+            fingerprint: tls.as_ref().map(|tls| tls.fingerprint.to_string()),
         };
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -65,7 +70,7 @@ impl TestServer {
                 .expect("serve");
         });
 
-        Self { address, tls, _data: data, shutdown: Some(shutdown_tx), thread: Some(thread) }
+        Self { address, tls, auth, _data: data, shutdown: Some(shutdown_tx), thread: Some(thread) }
     }
 
     fn https_client(&self, trust: Trust) -> Client {
@@ -664,4 +669,118 @@ fn names_that_are_only_awkward_elsewhere_are_restored() {
     let restore_options = RestoreOptions::new("laptop", &outcome.summary.id, target.path());
     restore::restore(&client, &restore_options, &mut |_| {}).expect("restore");
     assert_eq!(describe_tree(target.path()), describe_tree(source.path()));
+}
+
+// ---- who may do what --------------------------------------------------------
+
+fn status_of<T: std::fmt::Debug>(result: easybackup_core::Result<T>) -> u16 {
+    match result {
+        Err(Error::Server { status, .. }) => status,
+        other => panic!("expected the server to refuse, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_client_can_back_up_and_restore_but_not_delete() {
+    let server = TestServer::start();
+    let (_, token) = server.auth.credentials.add_client("laptop", "laptop").unwrap();
+    let client = server.client_with_token(Some(&token));
+    let source = make_source();
+    let target = tempfile::tempdir().unwrap();
+
+    let who = client.whoami().unwrap();
+    assert_eq!((who.kind, who.admin), (IdentityKind::Client, false));
+    client.check_access("laptop").unwrap();
+    assert!(client.check_access("other").is_err());
+
+    let id = backup::backup(&client, &options("laptop", source.path()), &mut |_| {})
+        .expect("backup")
+        .summary
+        .id;
+    restore::restore(&client, &RestoreOptions::new("laptop", &id, target.path()), &mut |_| {})
+        .expect("restore");
+
+    // What ransomware on that machine would try next.
+    assert_eq!(status_of(client.delete_snapshot("laptop", &id)), 403);
+    assert_eq!(status_of(client.collect_garbage()), 403);
+    assert_eq!(status_of(client.stats()), 403);
+    assert_eq!(server.client().snapshots(Some("laptop")).unwrap().len(), 1);
+}
+
+#[test]
+fn a_client_sees_nothing_of_other_repositories() {
+    let server = TestServer::start();
+    let source = make_source();
+    let id = backup::backup(&server.client(), &options("payroll", source.path()), &mut |_| {})
+        .expect("backup")
+        .summary
+        .id;
+
+    let (_, token) = server.auth.credentials.add_client("laptop", "laptop").unwrap();
+    let client = server.client_with_token(Some(&token));
+    assert!(client.repos().unwrap().is_empty());
+    assert!(client.snapshots(None).unwrap().is_empty());
+    assert_eq!(status_of(client.snapshots(Some("payroll"))), 403);
+    assert_eq!(status_of(client.snapshot("payroll", &id)), 403);
+    assert_eq!(status_of(client.download_file("payroll", &id, "hello.txt")), 403);
+    assert_eq!(status_of(client.missing_chunks("payroll", &["a".repeat(64)])), 403);
+    let intruding = backup::backup(&client, &options("payroll", source.path()), &mut |_| {});
+    assert_eq!(status_of(intruding), 403);
+    // Encoding the name differently is still the same name.
+    assert_eq!(server.raw("/v1/repos/%70ayroll/snapshots", Some(&token)).status(), 403);
+    assert_eq!(server.raw("/v1/clients", Some(&token)).status(), 403);
+
+    server.auth.credentials.remove_client("laptop").unwrap();
+    assert_eq!(status_of(client.whoami()), 401, "revoking works at once");
+}
+
+#[test]
+fn a_person_signs_in_and_manages_clients() {
+    let server = TestServer::start();
+    server.auth.credentials.add_user("yariv", "correct horse battery").unwrap();
+    let url = |path: &str| format!("http://{}{path}", server.address);
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let sign_in = |password: &str| {
+        agent
+            .post(url("/v1/session"))
+            .send_json(serde_json::json!({ "username": "yariv", "password": password }))
+            .unwrap()
+    };
+
+    let refused = sign_in("wrong horse battery");
+    assert_eq!(refused.status(), 401);
+    assert!(refused.headers().get("set-cookie").is_none());
+
+    let accepted = sign_in("correct horse battery");
+    assert_eq!(accepted.status(), 200);
+    let set_cookie = accepted.headers()["set-cookie"].to_str().unwrap().to_string();
+    assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
+    let cookie = set_cookie.split(';').next().unwrap();
+
+    let new_client = serde_json::json!({ "name": "web1" });
+    // Another site can make the browser send the cookie, but not the header.
+    let forged =
+        agent.post(url("/v1/clients")).header("Cookie", cookie).send_json(&new_client).unwrap();
+    assert_eq!(forged.status(), 403);
+
+    let mut created = agent
+        .post(url("/v1/clients"))
+        .header("Cookie", cookie)
+        .header("X-EasyBackup", "web")
+        .send_json(&new_client)
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    assert_eq!(created.headers()["cache-control"], "no-store");
+    let created: NewClientResponse = created.body_mut().read_json().unwrap();
+    assert_eq!(created.client.repo, "web1");
+    assert_eq!(
+        server.client_with_token(Some(&created.token)).whoami().unwrap().kind,
+        IdentityKind::Client
+    );
+
+    let signed_out = agent.delete(url("/v1/session")).header("Cookie", cookie).call().unwrap();
+    assert_eq!(signed_out.status(), 204);
+    let after = agent.get(url("/v1/clients")).header("Cookie", cookie).call().unwrap();
+    assert_eq!(after.status(), 401, "the session is gone on the server, not just the cookie");
 }

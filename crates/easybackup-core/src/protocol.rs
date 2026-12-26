@@ -1,10 +1,10 @@
 //! Wire types shared by the client and the server.
 //!
-//! The transport is plain HTTP so that any reverse proxy, VPN or TLS
-//! terminator can sit in front of the server without EasyBackup knowing.
-//!
 //! ```text
 //! GET    /v1/info                          server identity and protocol version
+//! GET    /v1/whoami                        who the presented credentials belong to
+//! POST   /v1/session                       sign in with a password, get a cookie
+//! DELETE /v1/session                       sign out
 //! GET    /v1/repos                         repositories known to the server
 //! POST   /v1/repos/{repo}/chunks/missing   which of these chunks must be uploaded
 //! PUT    /v1/chunks/{hash}                 upload one chunk (body = raw bytes)
@@ -13,9 +13,12 @@
 //! POST   /v1/repos/{repo}/snapshots        store a manifest, creating the repo
 //! GET    /v1/repos/{repo}/snapshots        list snapshots in one repository
 //! GET    /v1/repos/{repo}/snapshots/{id}   fetch a full manifest
-//! DELETE /v1/repos/{repo}/snapshots/{id}   forget a snapshot
-//! GET    /v1/stats                         storage totals
-//! POST   /v1/maintenance/gc                delete chunks no snapshot references
+//! DELETE /v1/repos/{repo}/snapshots/{id}   forget a snapshot (administrators)
+//! GET    /v1/stats                         storage totals (administrators)
+//! POST   /v1/maintenance/gc                delete unused chunks (administrators)
+//! GET    /v1/clients                       list clients (administrators)
+//! POST   /v1/clients                       add a client (administrators)
+//! DELETE /v1/clients/{name}                revoke a client (administrators)
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -25,12 +28,76 @@ pub struct ServerInfo {
     pub name: String,
     pub version: String,
     pub protocol: u32,
-    /// Whether the server requires an access token.
+    /// Whether the server requires a token or a password.
     #[serde(default)]
     pub auth_required: bool,
+    /// Whether anybody has an account to sign in to the web interface with.
+    #[serde(default)]
+    pub has_users: bool,
     /// Largest chunk the server will accept, in bytes.
     #[serde(default)]
     pub max_chunk_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityKind {
+    /// The server lets everyone in.
+    Anonymous,
+    /// A full-access token.
+    Token,
+    /// A person, signed in with a password.
+    User,
+    /// A machine, with a token of its own.
+    Client,
+}
+
+/// Who the server takes the caller to be.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub kind: IdentityKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The only repository the caller may use; absent if it may use any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Whether the caller may delete snapshots and manage the server.
+    #[serde(default)]
+    pub admin: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SignInRequest {
+    pub username: String,
+    pub password: String,
+}
+
+/// A machine that may store backups in one repository.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub name: String,
+    pub repo: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewClientRequest {
+    pub name: String,
+    /// Defaults to the client's name.
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+/// The only time a client's token is ever shown.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NewClientResponse {
+    pub client: ClientInfo,
+    pub token: String,
+    /// Fingerprint the client should pin, if the server signed its own certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -11,9 +11,9 @@ if [ "$(uname)" = "Linux" ]; then client=(sudo "$bin/easybackup" --system); fi
 
 mkdir "$work/files"
 echo "hello" > "$work/files/hello.txt"
-token="$("$bin/easybackup-server" --new-token)"
+token="$("$bin/easybackup-server" --data "$work/data" client add ci)"
 fingerprint="$("$bin/easybackup-server" --data "$work/data" --fingerprint)"
-"$bin/easybackup-server" --data "$work/data" --listen 127.0.0.1:18787 --token "$token" &
+"$bin/easybackup-server" --data "$work/data" --listen 127.0.0.1:18787 &
 server=$!
 
 cleanup() {
