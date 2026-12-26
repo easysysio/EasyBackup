@@ -4,6 +4,7 @@
 #   install -m 0755 easybackup-server /usr/local/bin/
 #   install -m 0600 -o easybackup tokens /etc/easybackup/tokens
 #   systemctl enable --now easybackup-server
+#   journalctl -u easybackup-server | grep fingerprint   # clients ask for this
 [Unit]
 Description=EasyBackup storage server
 Documentation=https://github.com/easysysio/EasyBackup

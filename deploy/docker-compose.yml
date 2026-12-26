@@ -3,8 +3,10 @@
 #   docker compose run --rm easybackup --new-token   # generate a token
 #   EASYBACKUP_TOKENS=<token> docker compose up -d
 #
-# The server speaks plain HTTP. Put it behind a reverse proxy with TLS, or keep
-# it on a private network or VPN.
+# The server generates its own certificate in the volume. Clients need its
+# fingerprint, which is in the log and also printed by:
+#
+#   docker compose exec easybackup easybackup-server --fingerprint
 services:
   easybackup:
     build: ..

@@ -27,6 +27,7 @@ jobs:
           - { os: macos-latest,   target: x86_64-apple-darwin,        gui: true,  cross: false }
           - { os: windows-latest, target: x86_64-pc-windows-msvc,     gui: true,  cross: false }
           - { os: windows-11-arm, target: aarch64-pc-windows-msvc,    gui: true,  cross: false }
+          - { os: windows-latest, target: i686-pc-windows-msvc,       gui: false, cross: true }
     steps:
       - uses: actions/checkout@v5
 
@@ -83,9 +84,42 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
+  # Machines GitHub has no runners for, but which still have files to back up.
+  # Only the command line client, which includes the agent.
+  clients:
+    name: client ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - i686-unknown-linux-musl
+          - armv7-unknown-linux-musleabihf
+          - arm-unknown-linux-musleabihf
+          - riscv64gc-unknown-linux-gnu
+          - powerpc64le-unknown-linux-gnu
+          - x86_64-unknown-freebsd
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - run: cross build --release --locked --target ${{ matrix.target }} -p easybackup-cli
+      - name: Package
+        run: |
+          name="easybackup-client-${GITHUB_REF_NAME:-dev}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/easybackup" README.md LICENSE "dist/$name/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: easybackup-client-${{ matrix.target }}
+          path: dist/*.tar.gz
+
   publish:
     name: attach to the release
-    needs: build
+    needs: [build, clients]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

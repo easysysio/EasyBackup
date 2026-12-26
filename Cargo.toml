@@ -10,7 +10,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/easysysio/EasyBackup"
 authors = ["EasyBackup contributors"]
@@ -25,6 +25,8 @@ filetime = "0.2"
 gethostname = "1"
 hex = "0.4"
 jiff = { version = "0.2", features = ["serde"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

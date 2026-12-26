@@ -7,22 +7,46 @@
 use std::sync::mpsc::Sender;
 use std::thread;
 
+use easybackup_core::Error;
+use easybackup_core::agent::{self, ClientFiles};
 use easybackup_core::backup::{self, BackupOptions, BackupOutcome, Progress};
 use easybackup_core::client::Client;
 use easybackup_core::manifest::{Snapshot, SnapshotSummary};
 use easybackup_core::protocol::{GcReport, ServerInfo, ServerStats};
 use easybackup_core::restore::{self, RestoreOptions, RestoreOutcome, RestoreProgress};
+use easybackup_core::service::{Scope, Service};
+use easybackup_core::tls::Fingerprint;
 use easybackup_core::util::format_bytes;
 
 /// A request from the UI to the worker.
 pub enum Job {
     Connect,
-    ListSnapshots { repo: Option<String> },
-    LoadSnapshot { repo: String, id: String },
+    ListSnapshots {
+        repo: Option<String>,
+    },
+    LoadSnapshot {
+        repo: String,
+        id: String,
+    },
     Backup(Box<BackupOptions>),
-    Restore { snapshot: Box<Snapshot>, options: Box<RestoreOptions> },
-    Forget { repo: String, id: String },
+    Restore {
+        snapshot: Box<Snapshot>,
+        options: Box<RestoreOptions>,
+    },
+    Forget {
+        repo: String,
+        id: String,
+    },
     CollectGarbage,
+    /// Runs a scheduled job from the config file right away.
+    RunScheduled {
+        files: ClientFiles,
+        name: String,
+    },
+    InstallAgent {
+        files: ClientFiles,
+    },
+    RemoveAgent,
 }
 
 impl Job {
@@ -36,6 +60,9 @@ impl Job {
             Job::Restore { options, .. } => format!("restoring into {}", options.target.display()),
             Job::Forget { .. } => "forgetting the snapshot…".into(),
             Job::CollectGarbage => "collecting garbage…".into(),
+            Job::RunScheduled { name, .. } => format!("running {name}…"),
+            Job::InstallAgent { .. } => "installing the background agent…".into(),
+            Job::RemoveAgent => "removing the background agent…".into(),
         }
     }
 }
@@ -45,11 +72,21 @@ pub enum Event {
     Connected(Box<ServerInfo>, Box<ServerStats>),
     Snapshots(Vec<SnapshotSummary>),
     Snapshot(Box<Snapshot>),
-    Progress { text: String, fraction: Option<f32> },
+    Progress {
+        text: String,
+        fraction: Option<f32>,
+    },
     BackupFinished(Box<BackupOutcome>),
     RestoreFinished(Box<RestoreOutcome>),
     Forgotten(String),
     GarbageCollected(GcReport),
+    /// The agent was installed or removed; carries what to tell the user.
+    AgentChanged(String),
+    /// The server's certificate has to be confirmed before anything is sent.
+    Untrusted {
+        fingerprint: Fingerprint,
+        changed: bool,
+    },
     Failed(String),
 }
 
@@ -65,88 +102,103 @@ pub fn spawn(job: Job, client: Client, events: Sender<Event>, repaint: impl Fn()
         };
 
         let result = execute(job, &client, &send);
-        if let Err(message) = result {
-            send(Event::Failed(message));
+        match result {
+            Ok(()) => {}
+            Err(Error::UntrustedServer { fingerprint, pinned, .. }) => {
+                send(Event::Untrusted { fingerprint, changed: pinned.is_some() })
+            }
+            Err(error) => send(Event::Failed(error.to_string())),
         }
     });
 }
 
-fn execute(job: Job, client: &Client, send: &impl Fn(Event)) -> Result<(), String> {
+fn execute(job: Job, client: &Client, send: &impl Fn(Event)) -> Result<(), Error> {
     match job {
         Job::Connect => {
-            let info = client.info().map_err(|e| e.to_string())?;
-            let stats = client.stats().map_err(|e| e.to_string())?;
+            let info = client.info()?;
+            let stats = client.stats()?;
             send(Event::Connected(Box::new(info), Box::new(stats)));
         }
         Job::ListSnapshots { repo } => {
-            let snapshots = client.snapshots(repo.as_deref()).map_err(|e| e.to_string())?;
+            let snapshots = client.snapshots(repo.as_deref())?;
             send(Event::Snapshots(snapshots));
         }
         Job::LoadSnapshot { repo, id } => {
-            let snapshot = client.snapshot(&repo, &id).map_err(|e| e.to_string())?;
+            let snapshot = client.snapshot(&repo, &id)?;
             send(Event::Snapshot(Box::new(snapshot)));
         }
         Job::Backup(options) => {
-            let mut uploaded = 0u64;
-            let mut total_entries = 0usize;
-            let outcome = backup::backup(client, &options, &mut |progress| match progress {
-                Progress::Scanning => {
-                    send(Event::Progress { text: "scanning…".into(), fraction: None })
-                }
-                Progress::Scanned { entries, bytes } => {
-                    total_entries = entries;
-                    send(Event::Progress {
-                        text: format!("{entries} entries, {}", format_bytes(bytes)),
-                        fraction: Some(0.0),
-                    });
-                }
-                Progress::File { path, index, total } => {
-                    send(Event::Progress { text: path, fraction: Some(fraction(index, total)) })
-                }
-                Progress::Uploaded { bytes } => {
-                    uploaded += bytes;
-                    send(Event::Progress {
-                        text: format!("uploaded {}", format_bytes(uploaded)),
-                        fraction: None,
-                    });
-                }
-                Progress::Storing => send(Event::Progress {
-                    text: "storing the manifest…".into(),
-                    fraction: Some(1.0),
-                }),
-            })
-            .map_err(|e| e.to_string())?;
+            let outcome = backup::backup(client, &options, &mut backup_progress(send))?;
             send(Event::BackupFinished(Box::new(outcome)));
         }
         Job::Restore { snapshot, options } => {
-            let outcome = restore::restore_manifest(client, &snapshot, &options, &mut |progress| {
-                match progress {
-                    RestoreProgress::Fetching => {
-                        send(Event::Progress { text: "fetching…".into(), fraction: None })
+            let outcome =
+                restore::restore_manifest(client, &snapshot, &options, &mut |progress| {
+                    match progress {
+                        RestoreProgress::Fetching => {
+                            send(Event::Progress { text: "fetching…".into(), fraction: None })
+                        }
+                        RestoreProgress::Planned { entries, bytes } => send(Event::Progress {
+                            text: format!("{entries} entries, {}", format_bytes(bytes)),
+                            fraction: Some(0.0),
+                        }),
+                        RestoreProgress::File { path, index, total } => send(Event::Progress {
+                            text: path,
+                            fraction: Some(fraction(index, total)),
+                        }),
+                        RestoreProgress::Wrote { .. } => {}
                     }
-                    RestoreProgress::Planned { entries, bytes } => send(Event::Progress {
-                        text: format!("{entries} entries, {}", format_bytes(bytes)),
-                        fraction: Some(0.0),
-                    }),
-                    RestoreProgress::File { path, index, total } => {
-                        send(Event::Progress { text: path, fraction: Some(fraction(index, total)) })
-                    }
-                    RestoreProgress::Wrote { .. } => {}
-                }
-            })
-            .map_err(|e| e.to_string())?;
+                })?;
             send(Event::RestoreFinished(Box::new(outcome)));
         }
         Job::Forget { repo, id } => {
-            client.delete_snapshot(&repo, &id).map_err(|e| e.to_string())?;
+            client.delete_snapshot(&repo, &id)?;
             send(Event::Forgotten(id));
         }
         Job::CollectGarbage => {
-            let report = client.collect_garbage().map_err(|e| e.to_string())?;
+            let report = client.collect_garbage()?;
             send(Event::GarbageCollected(report));
+        }
+        Job::RunScheduled { files, name } => {
+            let outcome = agent::run_job(&files, &name, &mut backup_progress(send))?;
+            send(Event::BackupFinished(Box::new(outcome)));
+        }
+        Job::InstallAgent { files } => {
+            // Better to fail here than quietly in the agent's log.
+            client.stats()?;
+            Service::new(&files.config, Scope::User)?.install()?;
+            send(Event::AgentChanged("the background agent is installed and running".into()));
+        }
+        Job::RemoveAgent => {
+            Service::uninstall(Scope::User)?;
+            send(Event::AgentChanged("the background agent was removed".into()));
         }
     }
     Ok(())
+}
+
+fn backup_progress(send: &impl Fn(Event)) -> impl FnMut(Progress) + '_ {
+    let mut uploaded = 0u64;
+    move |progress| match progress {
+        Progress::Scanning => send(Event::Progress { text: "scanning…".into(), fraction: None }),
+        Progress::Scanned { entries, bytes } => send(Event::Progress {
+            text: format!("{entries} entries, {}", format_bytes(bytes)),
+            fraction: Some(0.0),
+        }),
+        Progress::File { path, index, total } => {
+            send(Event::Progress { text: path, fraction: Some(fraction(index, total)) })
+        }
+        Progress::Uploaded { bytes } => {
+            uploaded += bytes;
+            send(Event::Progress {
+                text: format!("uploaded {}", format_bytes(uploaded)),
+                fraction: None,
+            });
+        }
+        Progress::Storing => {
+            send(Event::Progress { text: "storing the manifest…".into(), fraction: Some(1.0) })
+        }
+    }
 }
 
 fn fraction(index: usize, total: usize) -> f32 {

@@ -15,6 +15,7 @@
 //! # Ok::<(), easybackup_core::Error>(())
 //! ```
 
+pub mod agent;
 pub mod backup;
 pub mod chunker;
 pub mod client;
@@ -24,10 +25,13 @@ pub mod manifest;
 pub mod pattern;
 pub mod protocol;
 pub mod restore;
+pub mod schedule;
+pub mod service;
+pub mod tls;
 pub mod util;
 
 pub use client::Client;
-pub use config::ClientConfig;
+pub use config::{BackupJob, ClientConfig};
 pub use error::{Error, Result};
 pub use manifest::{Entry, EntryKind, PROTOCOL_VERSION, Snapshot, SnapshotSummary};
 

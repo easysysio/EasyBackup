@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use crate::tls::Fingerprint;
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
@@ -16,6 +18,16 @@ pub enum Error {
 
     #[error("could not reach the EasyBackup server: {0}")]
     Transport(String),
+
+    #[error("{}", untrusted_message(url, fingerprint, pinned, reason))]
+    UntrustedServer {
+        url: String,
+        /// What the server presented.
+        fingerprint: Fingerprint,
+        /// What the client was told to expect, if anything.
+        pinned: Option<Fingerprint>,
+        reason: String,
+    },
 
     #[error("server returned {status}: {message}")]
     Server { status: u16, message: String },
@@ -52,6 +64,28 @@ impl Error {
             Error::Server { status, .. } => *status == 429 || *status >= 500,
             _ => false,
         }
+    }
+}
+
+fn untrusted_message(
+    url: &str,
+    fingerprint: &Fingerprint,
+    pinned: &Option<Fingerprint>,
+    reason: &str,
+) -> String {
+    match pinned {
+        Some(pinned) => format!(
+            "the certificate of {url} has CHANGED, so nothing was sent to it.\n  \
+             expected {pinned}\n  received {fingerprint}\n\
+             Someone may be impersonating the server. If you replaced its certificate yourself, \
+             run `easybackup trust` to accept the new one"
+        ),
+        None => format!(
+            "the certificate of {url} is not trusted yet, so nothing was sent to it ({reason}).\n  \
+             fingerprint {fingerprint}\n\
+             Compare that with the fingerprint the server prints when it starts, then run \
+             `easybackup trust`"
+        ),
     }
 }
 

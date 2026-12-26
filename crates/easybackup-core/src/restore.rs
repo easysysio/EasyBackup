@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::client::Client;
 use crate::error::{Error, IoContext, Result};
-use crate::manifest::{Entry, EntryKind, Snapshot, resolve_under};
+use crate::manifest::{Entry, EntryKind, Snapshot, is_representable, resolve_under};
 use crate::pattern::PatternSet;
 
 /// Recently fetched chunks are kept around; repeated content inside one
@@ -88,13 +88,22 @@ pub fn restore_manifest(
         .collect();
     selected.sort_by(|a, b| a.path.cmp(&b.path));
 
+    let mut outcome = RestoreOutcome::default();
+    // One name this system cannot hold must not cost the rest of the restore.
+    selected.retain(|entry| {
+        let representable = is_representable(&entry.path);
+        if !representable {
+            outcome.warnings.push(format!("skipped {}: not a valid name here", entry.path));
+        }
+        representable
+    });
+
     let planned_bytes = selected.iter().map(|e| e.size).sum();
     progress(RestoreProgress::Planned { entries: selected.len(), bytes: planned_bytes });
 
     std::fs::create_dir_all(&options.target)
         .path_context("create the restore target", &options.target)?;
 
-    let mut outcome = RestoreOutcome::default();
     let mut cache = ChunkCache::new(CACHE_BYTES_LIMIT);
     let total = selected.len();
 

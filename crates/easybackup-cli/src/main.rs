@@ -1,6 +1,7 @@
 //! `easybackup` — the command line client.
 
 mod format;
+mod jobs;
 
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -10,10 +11,12 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use easybackup_core::backup::{self, BackupOptions, Progress};
 use easybackup_core::chunker::ChunkConfig;
+use easybackup_core::client::Trust;
 use easybackup_core::config::ClientConfig;
 use easybackup_core::manifest::EntryKind;
 use easybackup_core::pattern::PatternSet;
 use easybackup_core::restore::{self, RestoreOptions, RestoreProgress};
+use easybackup_core::tls::Fingerprint;
 use easybackup_core::util::{format_bytes, format_local_time, format_unix_time};
 use easybackup_core::{Client, Snapshot};
 
@@ -51,6 +54,14 @@ struct GlobalArgs {
     #[arg(long, global = true)]
     repo: Option<String>,
 
+    /// Use this config file instead of the default one
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
+
+    /// Use the machine-wide config file and service (needs an administrator)
+    #[arg(long, global = true, conflicts_with = "config")]
+    system: bool,
+
     /// Suppress progress output
     #[arg(long, short, global = true)]
     quiet: bool,
@@ -66,6 +77,22 @@ enum Command {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+    /// Check the server's certificate and remember it
+    Trust {
+        /// Expected fingerprint; skips the question if it matches
+        #[arg(long)]
+        fingerprint: Option<Fingerprint>,
+    },
+    /// Manage the directories this machine backs up on a schedule
+    Job {
+        #[command(subcommand)]
+        action: jobs::JobAction,
+    },
+    /// Run scheduled jobs, or install the service that does
+    Agent {
+        #[command(subcommand)]
+        action: jobs::AgentAction,
     },
     /// Show what the server reports about itself
     Status,
@@ -104,6 +131,12 @@ enum ConfigAction {
         /// Default repository to store
         #[arg(long)]
         repo: Option<String>,
+        /// Fingerprint of the one server certificate to accept
+        #[arg(long)]
+        fingerprint: Option<Fingerprint>,
+        /// Permit unencrypted http:// to other machines
+        #[arg(long, value_name = "BOOL")]
+        allow_http: Option<bool>,
         /// Replace the always-on exclude patterns
         #[arg(long = "exclude")]
         excludes: Option<Vec<String>>,
@@ -213,7 +246,10 @@ fn main() -> ExitCode {
 
 fn run(cli: &Cli) -> Result<()> {
     match &cli.command {
-        Command::Config { action } => config_command(action),
+        Command::Config { action } => config_command(cli, action),
+        Command::Trust { fingerprint } => trust(cli, *fingerprint),
+        Command::Job { action } => jobs::job_command(cli, action),
+        Command::Agent { action } => jobs::agent_command(cli, action),
         Command::Status => status(cli),
         Command::Repos => repos(cli),
         Command::Backup(args) => run_backup(cli, args),
@@ -228,11 +264,19 @@ fn run(cli: &Cli) -> Result<()> {
 
 // ---- settings -------------------------------------------------------------
 
+fn config_path(cli: &Cli) -> Result<PathBuf> {
+    match &cli.global.config {
+        Some(path) => Ok(path.clone()),
+        None if cli.global.system => Ok(ClientConfig::system_path()),
+        None => Ok(ClientConfig::path()?),
+    }
+}
+
 /// The stored config with command line flags layered on top.
 fn settings(cli: &Cli) -> Result<ClientConfig> {
-    let mut config = ClientConfig::load()?;
+    let mut config = ClientConfig::load_at(&config_path(cli)?)?;
     if let Some(server) = &cli.global.server {
-        config.server = Some(server.clone());
+        config.set_server(server);
     }
     if let Some(token) = &cli.global.token {
         config.token = Some(token.clone());
@@ -249,20 +293,28 @@ fn connect(cli: &Cli) -> Result<(Client, ClientConfig)> {
     Ok((client, config))
 }
 
-fn config_command(action: &ConfigAction) -> Result<()> {
+fn config_command(cli: &Cli, action: &ConfigAction) -> Result<()> {
+    let path = config_path(cli)?;
     match action {
         ConfigAction::Path => {
-            println!("{}", ClientConfig::path()?.display());
+            println!("{}", path.display());
         }
         ConfigAction::Show => {
-            let config = ClientConfig::load()?;
-            println!("config file  {}", ClientConfig::path()?.display());
+            let config = ClientConfig::load_at(&path)?;
+            println!("config file  {}", path.display());
             println!("server       {}", config.server.as_deref().unwrap_or("(not set)"));
             println!(
                 "token        {}",
                 // The token is a credential; confirm it exists without printing it.
                 if config.token.is_some() { "(set)" } else { "(not set)" }
             );
+            println!(
+                "certificate  {}",
+                config.fingerprint.as_deref().unwrap_or("(must be publicly signed)")
+            );
+            if config.allow_http {
+                println!("allow http   yes — unencrypted connections are permitted");
+            }
             println!("repository   {}", config.repo.as_deref().unwrap_or("(not set)"));
             println!(
                 "excludes     {}",
@@ -272,14 +324,18 @@ fn config_command(action: &ConfigAction) -> Result<()> {
                     config.excludes.join(", ")
                 }
             );
+            println!("jobs         {}", config.jobs.len());
         }
-        ConfigAction::Set { server, token, repo, excludes } => {
-            let mut config = match ClientConfig::path()?.exists() {
-                true => ClientConfig::load_from(&ClientConfig::path()?)?,
-                false => ClientConfig::default(),
-            };
+        ConfigAction::Set { server, token, repo, fingerprint, allow_http, excludes } => {
+            let mut config = ClientConfig::stored_at(&path)?;
             if let Some(server) = server {
-                config.server = Some(server.clone());
+                config.set_server(server);
+            }
+            if let Some(fingerprint) = fingerprint {
+                config.fingerprint = Some(fingerprint.to_string());
+            }
+            if let Some(allow_http) = allow_http {
+                config.allow_http = *allow_http;
             }
             if let Some(token) = token {
                 config.token = Some(token.clone());
@@ -291,10 +347,61 @@ fn config_command(action: &ConfigAction) -> Result<()> {
             if let Some(excludes) = excludes {
                 config.excludes = excludes.clone();
             }
-            config.save()?;
-            println!("saved {}", ClientConfig::path()?.display());
+            config.save_to(&path)?;
+            println!("saved {}", path.display());
         }
     }
+    Ok(())
+}
+
+/// Shows the certificate the configured server presents and pins it.
+fn trust(cli: &Cli, expected: Option<Fingerprint>) -> Result<()> {
+    let path = config_path(cli)?;
+    // The address may come from a flag or the environment; it is what gets saved.
+    let settings = settings(cli)?;
+    let server = settings.server.clone().context("no server configured — pass --server <url>")?;
+
+    // No token and no pin: this only looks at what is there.
+    let probe = Client::with_trust(&server, None, Trust::default())?;
+    let publicly_trusted = match probe.info() {
+        Ok(_) => true,
+        Err(easybackup_core::Error::UntrustedServer { .. }) => false,
+        Err(error) => return Err(error.into()),
+    };
+    let Some(presented) = probe.server_fingerprint() else {
+        bail!("{} does not use TLS, so it has no certificate to trust", probe.base_url());
+    };
+
+    println!("server       {}", probe.base_url());
+    println!("fingerprint  {presented}");
+    match expected {
+        Some(expected) if expected != presented => {
+            bail!("that is not the expected certificate ({expected}); nothing was changed")
+        }
+        Some(_) => {}
+        None if publicly_trusted => {
+            println!("signed by a public authority — it is trusted without pinning it");
+            return Ok(());
+        }
+        None => {
+            if let Some(previous) = &settings.fingerprint
+                && *previous != presented.to_string()
+            {
+                println!("previously   {previous}");
+            }
+            println!("Compare it with `easybackup-server --fingerprint` on the server.");
+            if !confirm("Is it the same?", cli.global.yes)? {
+                println!("cancelled — nothing was changed");
+                return Ok(());
+            }
+        }
+    }
+
+    let mut config = ClientConfig::stored_at(&path)?;
+    config.set_server(&server);
+    config.fingerprint = Some(presented.to_string());
+    config.save_to(&path)?;
+    println!("trusted; saved {}", path.display());
     Ok(())
 }
 
@@ -475,24 +582,7 @@ fn run_backup(cli: &Cli, args: &BackupArgs) -> Result<()> {
     };
 
     let mut status = StatusLine::new(cli.global.quiet || args.json);
-    let mut uploaded = 0u64;
-    let outcome = backup::backup(&client, &options, &mut |progress| match progress {
-        Progress::Scanning => status.set("scanning…"),
-        Progress::Scanned { entries, bytes } => {
-            status.set(&format!("{entries} entries, {}", format_bytes(bytes)))
-        }
-        Progress::File { path, index, total } => status.set(&format!(
-            "[{}] {} of {total}  {}",
-            percent(index, total),
-            index + 1,
-            shorten(&path, 48)
-        )),
-        Progress::Uploaded { bytes } => {
-            uploaded += bytes;
-            status.set(&format!("uploaded {}", format_bytes(uploaded)));
-        }
-        Progress::Storing => status.set("storing the manifest…"),
-    })?;
+    let outcome = backup::backup(&client, &options, &mut backup_progress(&mut status))?;
     status.clear();
 
     for warning in &outcome.warnings {
@@ -528,6 +618,28 @@ fn run_backup(cli: &Cli, args: &BackupArgs) -> Result<()> {
         println!("  {} path(s) were skipped, see the warnings above", outcome.warnings.len());
     }
     Ok(())
+}
+
+/// Shows a backup's progress on the status line.
+fn backup_progress(status: &mut StatusLine) -> impl FnMut(Progress) + '_ {
+    let mut uploaded = 0u64;
+    move |progress| match progress {
+        Progress::Scanning => status.set("scanning…"),
+        Progress::Scanned { entries, bytes } => {
+            status.set(&format!("{entries} entries, {}", format_bytes(bytes)))
+        }
+        Progress::File { path, index, total } => status.set(&format!(
+            "[{}] {} of {total}  {}",
+            percent(index, total),
+            index + 1,
+            shorten(&path, 48)
+        )),
+        Progress::Uploaded { bytes } => {
+            uploaded += bytes;
+            status.set(&format!("uploaded {}", format_bytes(uploaded)));
+        }
+        Progress::Storing => status.set("storing the manifest…"),
+    }
 }
 
 fn run_restore(cli: &Cli, args: &RestoreArgs) -> Result<()> {

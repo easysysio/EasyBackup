@@ -10,7 +10,9 @@ use tower_http::trace::TraceLayer;
 
 use easybackup_server::api::{self, AppState};
 use easybackup_server::auth::{self, Auth};
+use easybackup_server::serve::serve;
 use easybackup_server::store::Store;
+use easybackup_server::tls::{self, ServerTls};
 
 const DEFAULT_MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
@@ -44,6 +46,18 @@ struct Args {
     #[arg(long)]
     allow_anonymous: bool,
 
+    /// PEM certificate chain to serve HTTPS with, instead of a generated one.
+    #[arg(long, env = "EASYBACKUP_TLS_CERT", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+
+    /// PEM private key belonging to --tls-cert.
+    #[arg(long, env = "EASYBACKUP_TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+
+    /// Speak plain HTTP. Only for use behind a reverse proxy that adds TLS.
+    #[arg(long, conflicts_with_all = ["tls_cert", "tls_key"])]
+    no_tls: bool,
+
     /// Largest chunk the server will accept, in bytes.
     #[arg(long, env = "EASYBACKUP_MAX_CHUNK_BYTES", default_value_t = DEFAULT_MAX_CHUNK_BYTES)]
     max_chunk_bytes: usize,
@@ -55,6 +69,10 @@ struct Args {
     /// Print a freshly generated access token and exit.
     #[arg(long)]
     new_token: bool,
+
+    /// Print the fingerprint clients need to trust this server, and exit.
+    #[arg(long, conflicts_with = "no_tls")]
+    fingerprint: bool,
 }
 
 #[tokio::main]
@@ -63,6 +81,11 @@ async fn main() -> Result<()> {
 
     if args.new_token {
         println!("{}", auth::generate_token().context("could not generate a token")?);
+        return Ok(());
+    }
+
+    if args.fingerprint {
+        println!("{}", load_tls(&args)?.fingerprint);
         return Ok(());
     }
 
@@ -77,8 +100,10 @@ async fn main() -> Result<()> {
     if tokens.is_empty() && !args.allow_anonymous {
         anyhow::bail!(
             "no access tokens configured.\n\n\
-             Give the server a token:\n    \
-             easybackup-server --token $(easybackup-server --new-token)\n\n\
+             Generate one, and keep a copy for the clients:\n    \
+             easybackup-server --new-token\n\n\
+             Then start the server with it:\n    \
+             easybackup-server --token <token>\n\n\
              Or, if this server is only reachable from a trusted network, run it open:\n    \
              easybackup-server --allow-anonymous\n\n\
              Running it through cargo? The server's flags go after `--`:\n    \
@@ -103,25 +128,39 @@ async fn main() -> Result<()> {
 
     let app = api::router(state).layer(TraceLayer::new_for_http());
 
-    let listener = tokio::net::TcpListener::bind(args.listen)
-        .await
+    let tls = if args.no_tls { None } else { Some(load_tls(&args)?) };
+
+    let listener = std::net::TcpListener::bind(args.listen)
         .with_context(|| format!("could not listen on {}", args.listen))?;
     let bound = listener.local_addr().unwrap_or(args.listen);
     tracing::info!(
-        address = %bound,
+        address = %format!("{}://{bound}", if tls.is_some() { "https" } else { "http" }),
         data = %data_dir,
         tokens = tokens.len(),
         web = !args.no_web,
         "EasyBackup server ready"
     );
+    match &tls {
+        Some(tls) => tracing::info!("certificate fingerprint: {}", tls.fingerprint),
+        None if !bound.ip().is_loopback() => tracing::warn!(
+            "serving without TLS: tokens and files are readable by anyone on the network path"
+        ),
+        None => {}
+    }
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+    serve(listener, app, tls.as_ref(), shutdown_signal())
         .await
         .context("the server stopped unexpectedly")?;
 
     tracing::info!("shut down cleanly");
     Ok(())
+}
+
+fn load_tls(args: &Args) -> Result<ServerTls> {
+    match (&args.tls_cert, &args.tls_key) {
+        (Some(certificate), Some(key)) => ServerTls::load(certificate, key),
+        _ => ServerTls::load_or_generate(&tls::directory(&args.data)),
+    }
 }
 
 fn collect_tokens(args: &Args) -> Result<Vec<String>> {

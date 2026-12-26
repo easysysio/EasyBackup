@@ -21,9 +21,14 @@ use easybackup_core::manifest::{Snapshot, SnapshotSummary, validate_hash, valida
 use easybackup_core::protocol::{GcReport, RepoInfo, ServerStats};
 use easybackup_core::util::new_snapshot_id;
 
-/// Chunks written this recently are never collected, so a backup that is still
-/// uploading cannot have its chunks deleted before its manifest arrives.
-const GC_GRACE: Duration = Duration::from_secs(60 * 60);
+/// Chunks a client uploaded or was told about this recently are never collected,
+/// so a backup in progress keeps its chunks until its manifest arrives. A first
+/// backup can take many hours, hence a whole day.
+const GC_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Chunks older than this have their age reset when a client relies on them.
+/// Well under [`GC_GRACE`], but long enough that hourly backups rarely write.
+const REFRESH_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -32,6 +37,12 @@ pub enum StoreError {
 
     #[error("{0}")]
     Invalid(String),
+
+    #[error(
+        "the snapshot refers to {0} chunk(s) this server does not hold; run the backup again to \
+         upload them"
+    )]
+    MissingChunks(usize),
 
     #[error("chunk contents do not match the address they were uploaded under")]
     HashMismatch,
@@ -97,15 +108,39 @@ impl Store {
     }
 
     /// Returns the subset of `hashes` the store does not hold.
+    ///
+    /// The client will not upload the others, so this is a promise to keep
+    /// them: it restarts their grace period even if no snapshot refers to them.
     pub fn missing_chunks(&self, hashes: &[String]) -> Result<Vec<String>> {
+        let _guard = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let mut missing = Vec::new();
         for hash in hashes {
             validate_hash(hash).map_err(|e| StoreError::Invalid(e.to_string()))?;
-            if !self.has_chunk(hash) {
+            if !self.refresh(&self.object_path(hash)) {
                 missing.push(hash.clone());
             }
         }
         Ok(missing)
+    }
+
+    /// Restarts a chunk's grace period. False if the chunk is not there, or
+    /// cannot be kept: having the client send it again is always safe.
+    fn refresh(&self, path: &Path) -> bool {
+        let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+            return false;
+        };
+        let now = SystemTime::now();
+        if now.duration_since(modified).is_ok_and(|age| age < REFRESH_AFTER) {
+            return true;
+        }
+        let touched = std::fs::File::options()
+            .append(true)
+            .open(path)
+            .and_then(|file| file.set_modified(now));
+        if let Err(error) = &touched {
+            tracing::warn!(path = %path.display(), %error, "could not refresh a chunk's age");
+        }
+        touched.is_ok()
     }
 
     /// Stores a chunk. Returns false if it was already present.
@@ -117,7 +152,7 @@ impl Store {
 
         let _guard = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
         let path = self.object_path(hash);
-        if path.exists() {
+        if self.refresh(&path) {
             return Ok(false);
         }
         if let Some(parent) = path.parent() {
@@ -158,6 +193,13 @@ impl Store {
         }
 
         let _guard = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
+
+        // A snapshot that cannot be restored must not look like a good backup.
+        let distinct: HashSet<&str> = snapshot.chunk_hashes().collect();
+        let missing = distinct.iter().filter(|hash| !self.has_chunk(hash)).count();
+        if missing > 0 {
+            return Err(StoreError::MissingChunks(missing));
+        }
 
         std::fs::create_dir_all(dir.join("snapshots"))
             .map_err(io(format!("could not create {}", dir.display())))?;
@@ -323,7 +365,7 @@ impl Store {
     ///
     /// Takes the write side of the store lock, so uploads and manifest writes
     /// wait for it; chunks younger than [`GC_GRACE`] are spared so that a
-    /// backup still in flight keeps the chunks it has already sent.
+    /// backup still in flight keeps the chunks it is counting on.
     pub fn collect_garbage(&self) -> Result<GcReport> {
         let _guard = self.gc_lock.write().unwrap_or_else(|e| e.into_inner());
 
@@ -581,6 +623,30 @@ mod tests {
         assert_eq!(report.freed_bytes, orphan.len() as u64);
         assert!(store.has_chunk(&referenced_hash));
         assert!(!store.has_chunk(&orphan_hash));
+    }
+
+    #[test]
+    fn a_chunk_a_client_was_told_about_survives_collection() {
+        let (_dir, store) = store();
+        let data = b"left over from a forgotten snapshot".to_vec();
+        let hash = blake3::hash(&data).to_hex().to_string();
+        store.put_chunk(&hash, &data).unwrap();
+        let old = filetime::FileTime::from_system_time(SystemTime::now() - GC_GRACE * 2);
+        filetime::set_file_mtime(store.object_path(&hash), old).unwrap();
+
+        // A backup asks, hears "already here", and skips the upload...
+        assert!(store.missing_chunks(std::slice::from_ref(&hash)).unwrap().is_empty());
+        // ...so a collection before its manifest arrives must not take it away.
+        assert_eq!(store.collect_garbage().unwrap().removed_objects, 0);
+        store.create_snapshot("laptop", snapshot("laptop", vec![hash])).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_with_missing_chunks_is_refused() {
+        let (_dir, store) = store();
+        let result = store.create_snapshot("laptop", snapshot("laptop", vec!["a".repeat(64)]));
+        assert!(matches!(result, Err(StoreError::MissingChunks(1))), "{result:?}");
+        assert!(store.repos().unwrap().is_empty());
     }
 
     #[test]

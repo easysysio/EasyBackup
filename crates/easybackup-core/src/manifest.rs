@@ -139,6 +139,14 @@ pub fn to_portable(path: &Path) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// True when this system can hold a file of this name.
+///
+/// `:` and `\\` are ordinary characters in Unix file names, but on Windows they
+/// select a drive, a stream or a directory instead of naming a file.
+pub fn is_representable(portable: &str) -> bool {
+    !(cfg!(windows) && portable.contains([':', '\\']))
+}
+
 /// Resolves a manifest path against a restore target.
 ///
 /// This is the trust boundary for restores: manifests come from the server, so
@@ -152,7 +160,7 @@ pub fn resolve_under(base: &Path, portable: &str) -> Result<PathBuf> {
         if part.is_empty() || part == "." || part == ".." {
             return Err(Error::other(format!("manifest contains an unsafe path: {portable}")));
         }
-        if part.contains('\\') || part.contains(':') || part.contains('\0') {
+        if !is_representable(part) || part.contains('\0') {
             return Err(Error::other(format!("manifest contains an unsafe path: {portable}")));
         }
         out.push(part);
@@ -207,8 +215,12 @@ mod tests {
     fn resolve_under_rejects_escapes() {
         let base = Path::new("/restore");
         assert_eq!(resolve_under(base, "a/b").unwrap(), Path::new("/restore/a/b"));
-        for hostile in ["../etc/passwd", "a/../../b", "a//b", "..", "a/b/", "C:/x", "a\\b"] {
+        for hostile in ["../etc/passwd", "a/../../b", "a//b", "..", "a/b/", "/etc", "a\0"] {
             assert!(resolve_under(base, hostile).is_err(), "{hostile} should be rejected");
+        }
+        // Harmless names on Unix, but ways out of the target on Windows.
+        for name in ["C:/x", "a\\b", "..\\up"] {
+            assert_eq!(resolve_under(base, name).is_err(), cfg!(windows), "{name}");
         }
     }
 

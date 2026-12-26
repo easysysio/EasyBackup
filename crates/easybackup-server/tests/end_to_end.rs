@@ -8,20 +8,26 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use easybackup_core::Error;
+use easybackup_core::agent::{self, ClientFiles, Log, State};
 use easybackup_core::backup::{self, BackupOptions};
 use easybackup_core::chunker::ChunkConfig;
-use easybackup_core::client::Client;
+use easybackup_core::client::{Client, Trust};
+use easybackup_core::config::{BackupJob, ClientConfig};
 use easybackup_core::pattern::PatternSet;
 use easybackup_core::restore::{self, RestoreOptions};
 use easybackup_server::api::{self, AppState};
 use easybackup_server::auth::Auth;
+use easybackup_server::serve::serve;
 use easybackup_server::store::Store;
+use easybackup_server::tls::ServerTls;
 
 const TOKEN: &str = "test-token";
 
 /// A running server, torn down when the test ends.
 struct TestServer {
     address: SocketAddr,
+    tls: Option<ServerTls>,
     _data: tempfile::TempDir,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -29,11 +35,12 @@ struct TestServer {
 
 impl TestServer {
     fn start() -> Self {
-        Self::start_with_web(true)
+        Self::start_with(true, false)
     }
 
-    fn start_with_web(serve_web: bool) -> Self {
+    fn start_with(serve_web: bool, secure: bool) -> Self {
         let data = tempfile::tempdir().expect("temp dir");
+        let tls = secure.then(|| ServerTls::load_or_generate(data.path()).expect("certificate"));
         let store = Store::open(data.path()).expect("open store");
         let state = AppState {
             store: Arc::new(store),
@@ -42,26 +49,28 @@ impl TestServer {
             serve_web,
         };
 
-        let (address_tx, address_rx) = std::sync::mpsc::channel();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("local addr");
 
+        let server_tls = tls.clone();
         let thread = std::thread::spawn(move || {
             let runtime =
                 tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
-            runtime.block_on(async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-                address_tx.send(listener.local_addr().expect("local addr")).expect("send address");
-                axum::serve(listener, api::router(state))
-                    .with_graceful_shutdown(async {
-                        let _ = shutdown_rx.await;
-                    })
-                    .await
-                    .expect("serve");
-            });
+            let shutdown = async {
+                let _ = shutdown_rx.await;
+            };
+            runtime
+                .block_on(serve(listener, api::router(state), server_tls.as_ref(), shutdown))
+                .expect("serve");
         });
 
-        let address = address_rx.recv().expect("server address");
-        Self { address, _data: data, shutdown: Some(shutdown_tx), thread: Some(thread) }
+        Self { address, tls, _data: data, shutdown: Some(shutdown_tx), thread: Some(thread) }
+    }
+
+    fn https_client(&self, trust: Trust) -> Client {
+        Client::with_trust(&format!("https://{}", self.address), Some(TOKEN.into()), trust)
+            .expect("client")
     }
 
     fn client(&self) -> Client {
@@ -459,7 +468,7 @@ fn the_web_interface_is_served_from_the_binary() {
 
 #[test]
 fn the_web_interface_can_be_turned_off() {
-    let server = TestServer::start_with_web(false);
+    let server = TestServer::start_with(false, false);
 
     let mut page = server.raw("/", None);
     assert_eq!(page.status(), 200);
@@ -517,4 +526,142 @@ fn downloads_name_the_file_and_refuse_anything_that_is_not_one() {
 
     // And the endpoint is behind the token like everything else.
     assert_eq!(server.raw(&format!("{path}hello.txt"), None).status(), 401);
+}
+
+// ---- the secure connection --------------------------------------------------
+
+#[test]
+fn a_pinned_certificate_carries_a_whole_backup_and_restore() {
+    let server = TestServer::start_with(true, true);
+    let fingerprint = server.tls.as_ref().unwrap().fingerprint;
+    let client = server.https_client(Trust { fingerprint: Some(fingerprint), ..Trust::default() });
+    let source = make_source();
+    let target = tempfile::tempdir().unwrap();
+
+    let outcome =
+        backup::backup(&client, &options("laptop", source.path()), &mut |_| {}).expect("backup");
+    let restore_options = RestoreOptions::new("laptop", &outcome.summary.id, target.path());
+    restore::restore(&client, &restore_options, &mut |_| {}).expect("restore");
+
+    let mut expected = describe_tree(source.path());
+    expected.remove("scratch.tmp");
+    assert_eq!(describe_tree(target.path()), expected);
+}
+
+#[test]
+fn a_certificate_nobody_vouched_for_is_refused() {
+    let server = TestServer::start_with(true, true);
+    let presented = server.tls.as_ref().unwrap().fingerprint;
+
+    // Not pinned, and not signed by a public authority.
+    match server.https_client(Trust::default()).info() {
+        Err(Error::UntrustedServer { fingerprint, pinned: None, .. }) => {
+            assert_eq!(fingerprint, presented, "the error names what to compare");
+        }
+        other => panic!("expected the server to be refused, got {other:?}"),
+    }
+
+    // Pinned to a different server's certificate.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = ServerTls::load_or_generate(elsewhere.path()).unwrap().fingerprint;
+    let client = server.https_client(Trust { fingerprint: Some(other), ..Trust::default() });
+    match client.info() {
+        Err(Error::UntrustedServer { pinned: Some(pinned), .. }) => assert_eq!(pinned, other),
+        result => panic!("expected the server to be refused, got {result:?}"),
+    }
+}
+
+// ---- scheduled jobs ---------------------------------------------------------
+
+/// A client machine: a config file pointing at `server`, and nothing else.
+fn client_machine(server: &TestServer, jobs: Vec<BackupJob>) -> (tempfile::TempDir, ClientFiles) {
+    let home = tempfile::tempdir().unwrap();
+    let files = ClientFiles::new(home.path().join("config.json"));
+    let config = ClientConfig {
+        server: Some(format!("https://{}", server.address)),
+        token: Some(TOKEN.into()),
+        fingerprint: server.tls.as_ref().map(|tls| tls.fingerprint.to_string()),
+        repo: Some("laptop".into()),
+        excludes: vec!["*.tmp".into()],
+        jobs,
+        ..ClientConfig::default()
+    };
+    config.save_to(&files.config).unwrap();
+    (home, files)
+}
+
+#[test]
+fn the_agent_runs_each_due_job_once() {
+    let server = TestServer::start_with(true, true);
+    let source = make_source();
+    let daily = "daily 02:00".parse().unwrap();
+    let mut nested = BackupJob::new("nested", source.path().join("nested"), daily);
+    nested.repo = Some("elsewhere".into());
+    let jobs = vec![BackupJob::new("everything", source.path(), "hourly".parse().unwrap()), nested];
+    let (_home, files) = client_machine(&server, jobs);
+    let mut log = Log::File(files.log());
+
+    assert!(agent::run_due(&files, &mut log).unwrap(), "the first job");
+    assert!(agent::run_due(&files, &mut log).unwrap(), "the second job");
+    assert!(!agent::run_due(&files, &mut log).unwrap(), "nothing is due any more");
+
+    let config = ClientConfig::stored_at(&files.config).unwrap();
+    let client = config.client().unwrap();
+    let laptop = client.snapshots(Some("laptop")).unwrap();
+    assert_eq!(laptop.len(), 1);
+    assert_eq!(laptop[0].tags, ["everything"]);
+    assert_eq!(laptop[0].stats.files, 5, "machine-wide excludes apply to jobs");
+
+    // The second job's files were all part of the first, so none were sent.
+    let elsewhere = client.snapshots(Some("elsewhere")).unwrap();
+    assert_eq!(elsewhere.len(), 1);
+    assert!(elsewhere[0].stats.total_bytes > 0);
+    assert_eq!(elsewhere[0].stats.uploaded_bytes, 0);
+}
+
+#[test]
+fn a_failed_job_is_recorded_and_does_not_stop_the_others() {
+    let server = TestServer::start_with(true, true);
+    let source = make_source();
+    let hourly = || "hourly".parse().unwrap();
+    let jobs = vec![
+        BackupJob::new("unplugged", source.path().join("no-such-disk"), hourly()),
+        BackupJob::new("fine", source.path(), hourly()),
+    ];
+    let (_home, files) = client_machine(&server, jobs);
+    let mut log = Log::File(files.log());
+    while agent::run_due(&files, &mut log).unwrap() {}
+
+    let config = ClientConfig::stored_at(&files.config).unwrap();
+    let state = State::load(&files);
+    let unplugged = state.status(&config.jobs[0]);
+    assert_eq!(unplugged.failures, 1);
+    assert!(unplugged.last_error.unwrap().contains("no-such-disk"));
+    let fine = state.status(&config.jobs[1]);
+    assert_eq!(fine.failures, 0);
+    assert!(fine.last_snapshot.is_some());
+
+    let log = std::fs::read_to_string(files.log()).unwrap();
+    assert!(log.contains("unplugged: FAILED") && log.contains("fine: stored"), "{log}");
+    assert!(!log.contains(TOKEN), "the log must not leak the token");
+}
+
+/// `:` and `\\` are fine in Unix file names, and one of them must not cost the
+/// rest of the restore.
+#[cfg(unix)]
+#[test]
+fn names_that_are_only_awkward_elsewhere_are_restored() {
+    let server = TestServer::start();
+    let client = server.client();
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("Meeting 10:30.txt"), b"notes").unwrap();
+    std::fs::write(source.path().join("back\\slash.txt"), b"slash").unwrap();
+    std::fs::write(source.path().join("plain.txt"), b"plain").unwrap();
+    let target = tempfile::tempdir().unwrap();
+
+    let outcome =
+        backup::backup(&client, &options("laptop", source.path()), &mut |_| {}).expect("backup");
+    let restore_options = RestoreOptions::new("laptop", &outcome.summary.id, target.path());
+    restore::restore(&client, &restore_options, &mut |_| {}).expect("restore");
+    assert_eq!(describe_tree(target.path()), describe_tree(source.path()));
 }

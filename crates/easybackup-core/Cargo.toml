@@ -14,11 +14,16 @@ filetime.workspace = true
 gethostname.workspace = true
 hex.workspace = true
 jiff.workspace = true
+ring.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-ureq = { version = "3", features = ["json", "rustls"], default-features = false }
+# Certificate pinning plugs into ureq's `unversioned` transport API, which may
+# change in a minor release, so stay on the minor version it was written for.
+ureq = { version = "~3.4", features = ["json", "rustls"], default-features = false }
+webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3"

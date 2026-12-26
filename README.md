@@ -11,13 +11,17 @@ costs no extra space.
 
 - **One server, many machines.** Each machine backs up into a named repository
   on a shared server.
+- **Scheduled on every client.** Each machine lists the directories it backs up
+  and when; a background agent does the rest on Linux, macOS and Windows.
+- **Encrypted in transit.** The server speaks HTTPS out of the box, and clients
+  refuse to send anything to a server they have not been told to trust.
 - **Deduplicated and resumable.** Re-running a backup after an interruption
   re-uploads only what is genuinely missing.
 - **Restore anywhere.** Manifests store portable paths, so a backup taken on
   Linux restores on macOS or Windows.
 - **Three ways in.** A command line client, a desktop app, and a web interface
   the server itself serves — the CLI and the desktop app share one engine.
-- **No database, no daemon on the client.** The server keeps everything in one
+- **No database.** The server keeps everything in one
   directory you can copy, snapshot, or replicate.
 
 ## Contents
@@ -32,12 +36,12 @@ costs no extra space.
 ```
    client machines                          server
  ┌──────────────────┐
- │ easybackup (CLI) │──┐
- └──────────────────┘  │   HTTP + bearer token   ┌───────────────────────┐
- ┌──────────────────┐  ├────────────────────────►│ easybackup-server     │
- │ easybackup-gui   │──┘   chunks + manifests    │  objects/  (chunks)   │
- └──────────────────┘                            │  repos/    (snapshots)│
-                                                 └───────────────────────┘
+ │ easybackup (CLI, │──┐
+ │ scheduled agent) │  │  HTTPS + bearer token   ┌───────────────────────┐
+ └──────────────────┘  ├────────────────────────►│ easybackup-server     │
+ ┌──────────────────┐  │   chunks + manifests    │  objects/  (chunks)   │
+ │ easybackup-gui   │──┘                         │  repos/    (snapshots)│
+ └──────────────────┘                            └───────────────────────┘
 ```
 
 ## Quick start
@@ -61,6 +65,17 @@ Generate an access token, then run the server with it:
 ```
 
 It listens on `0.0.0.0:8787` by default, and serves its web interface there.
+The first start generates a certificate and prints its **fingerprint**, which is
+what clients use to recognise this server. To see it again:
+
+```bash
+./target/release/easybackup-server --data /var/lib/easybackup --fingerprint
+```
+
+If you have a certificate from a public authority, pass `--tls-cert` and
+`--tls-key` (PEM) instead and clients need no fingerprint; restart the server
+after renewing it. Behind a reverse proxy that adds TLS, use `--no-tls`.
+
 To run it without any token — only sensible on a trusted network — pass
 `--allow-anonymous`; to serve the API without the web interface, pass `--no-web`.
 
@@ -73,12 +88,21 @@ docker compose -f deploy/docker-compose.yml up -d
 ### 2. Point a client at it
 
 ```bash
-easybackup config set --server http://backup.lan:8787 --token <token> --repo laptop
+easybackup config set --server https://backup.lan:8787 --token <token> --repo laptop
 ```
+
+```bash
+easybackup trust
+```
+
+`trust` shows the fingerprint of the certificate the server presents; confirm it
+if it matches the one the server printed. (`trust --fingerprint <fp>` checks it
+for you, for scripted installs.) If the certificate ever changes, clients stop
+and say so rather than carry on.
 
 Settings land in a config file (`easybackup config path` prints where), and the
 token is written with owner-only permissions. `EASYBACKUP_SERVER`,
-`EASYBACKUP_TOKEN` and `EASYBACKUP_REPO` override the file, and the `--server`,
+`EASYBACKUP_TOKEN`, `EASYBACKUP_FINGERPRINT` and `EASYBACKUP_REPO` override the file, and the `--server`,
 `--token` and `--repo` flags override both.
 
 ### 3. Back up
@@ -94,7 +118,23 @@ snapshot 20260826T195933Z-24a77c3262 stored in laptop
   uploaded 118.7 MiB — 4.0 GiB saved (97.2%)
 ```
 
-### 4. Restore
+### 4. Do it on a schedule
+
+Tell each client what to back up and when, then install its agent:
+
+```bash
+easybackup job add documents ~/Documents --schedule "daily 02:00" --exclude '*.tmp'
+easybackup job add projects ~/Projects --schedule "every 6h"
+easybackup agent install
+```
+
+```bash
+easybackup job list
+```
+
+See [Scheduled backups](#scheduled-backups) for the details.
+
+### 5. Restore
 
 ```bash
 easybackup snapshots
@@ -104,10 +144,60 @@ easybackup restore latest --target ~/restored
 
 Restore never overwrites an existing file unless you pass `--force`.
 
+## Scheduled backups
+
+A **job** is a directory (or file), a schedule and optional excludes. Jobs live in
+the client's config file, so each machine decides what it backs up:
+
+| Schedule | Runs |
+| --- | --- |
+| `hourly`, `every 30m`, `every 6h`, `every 2d` | That long after the previous run started |
+| `daily 02:00` | Every day at that local time |
+| `weekdays 18:00` | Monday to Friday |
+| `weekly sun 03:00`, `weekly mon,thu 02:00` | On those days |
+
+The **agent** runs them. `easybackup agent install` registers it with systemd,
+launchd or the Windows Task Scheduler, which only keep it running — the schedule
+is the agent's own, so it behaves the same everywhere:
+
+- The first backup starts as soon as the agent sees a new job.
+- A run missed because the machine was off or asleep happens when it is back.
+- A failed run is retried after 5 minutes, then at growing intervals up to an
+  hour. `job list` shows the error.
+- Jobs run one at a time, and changes to the config apply within seconds.
+
+By default the agent runs as you, while you are logged in. To back up a machine
+as root or SYSTEM from boot, use the machine-wide config file by adding
+`--system` to *every* command, from an administrator shell:
+
+```bash
+sudo easybackup --system config set --server https://backup.lan:8787 --token <token> --repo web1
+sudo easybackup --system trust
+sudo easybackup --system job add etc /etc --schedule "daily 02:00"
+sudo easybackup --system agent install
+```
+
+Notes per system:
+
+- **Linux** needs systemd for `agent install`. A user's agent stops at logout
+  unless you run `loginctl enable-linger`. With another init system, have it run
+  `easybackup agent run`.
+- **macOS** protects Documents, Desktop and similar folders: give the
+  `easybackup` program Full Disk Access in System Settings, or those jobs fail.
+- **Windows** opens a console window for a moment when the agent starts.
+
+If you would rather use cron or your own timer, `easybackup backup` is all it
+takes; [deploy/](deploy) has a systemd timer example.
+
 ## Command line
 
 ```
 easybackup config set|show|path    Store the server address, token and repository
+easybackup trust                   Check and remember the server's certificate
+easybackup job add|list|set|run    Directories to back up on a schedule
+easybackup job pause|resume|remove
+easybackup agent install|status    The background agent that runs the jobs
+easybackup agent uninstall|run
 easybackup status                  What the server reports about itself
 easybackup repos                   Repositories on the server
 easybackup backup <path>           Back up a file or directory
@@ -136,13 +226,15 @@ with no `/` matches file names at any depth, so `--exclude node_modules` works
 the way it does in `.gitignore`.
 
 `forget` removes the snapshot; the space comes back on the next `gc`. Garbage
-collection spares any chunk written in the last hour, so it is safe to run while
-another machine is mid-backup.
+collection spares any chunk a backup used in the last day, so it is safe to run
+while another machine is mid-backup.
 
 ## Web interface
 
-Open the server's address in a browser: `http://backup.lan:8787`. Paste an
-access token once and it stays in that browser.
+Open the server's address in a browser: `https://backup.lan:8787`. Paste an
+access token once and it stays in that browser. With the generated certificate
+the browser warns that it does not know the server; compare the SHA-256
+fingerprint in its certificate details before continuing.
 
 The page has three tabs: **Overview** (storage totals and garbage collection),
 **Repositories**, and **Snapshots** (browse a snapshot's contents, filter it,
@@ -163,8 +255,9 @@ CDN, no network access beyond the server itself. `--no-web` turns it off.
 cargo run --release -p easybackup-gui
 ```
 
-The window has four tabs: **Back up** (pick a folder, set excludes, watch
-progress), **Snapshots** (browse snapshots and their contents, forget one),
+The window has five tabs: **Back up** (pick a folder, set excludes, watch
+progress), **Schedule** (choose folders and times, and install the agent),
+**Snapshots** (browse snapshots and their contents, forget one),
 **Restore** (choose a target folder and an optional filter), and **Server**
 (totals and garbage collection). It reads and writes the same config file as the
 CLI, so configuring either one configures both.
@@ -178,6 +271,7 @@ Everything the server owns lives under one directory:
 <data>/repos/<repo>/snapshots/<id>.json        full manifests
 <data>/repos/<repo>/index/<id>.json            summaries, for fast listings
 <data>/tmp/                                    staging for atomic writes
+<data>/tls/                                    generated certificate and private key
 ```
 
 Backing up the server itself means copying that directory. Chunk files are
@@ -186,7 +280,7 @@ rsync-style replica converges.
 
 ## Protocol
 
-Clients talk plain HTTP with a bearer token; see [docs/protocol.md](docs/protocol.md)
+Clients talk HTTPS with a bearer token; see [docs/protocol.md](docs/protocol.md)
 for the endpoints, the manifest schema and what a third-party client has to do.
 
 ## Security
@@ -194,9 +288,12 @@ for the endpoints, the manifest schema and what a third-party client has to do.
 - **The web interface** keeps its token in the browser's `localStorage` and
   sends it as a bearer token, the same way the CLI does. On a shared computer,
   use "Sign out" — or `--no-web`.
-- **Transport.** The server speaks HTTP, not HTTPS. Run it behind a reverse
-  proxy that terminates TLS, or keep it on a private network or VPN. Tokens are
-  sent in a header, so plain HTTP over the open internet would expose them.
+- **Transport.** TLS 1.2 or 1.3. A client accepts either a publicly signed
+  certificate for the server's name, or exactly the one whose fingerprint you
+  confirmed — checked before the token is sent. Plain `http://` is refused
+  except to the same machine, unless you `config set --allow-http true`.
+- **The server's private key** is in `<data>/tls/`, readable by its owner only.
+  Copies of the data directory contain it, so protect them the same way.
 - **Tokens.** Any valid token can read and write every repository — tokens
   separate "who may talk to this server" from the outside world, not one client
   from another. Give each machine its own token so you can revoke one of them.
@@ -221,6 +318,11 @@ every target and the GUI for the desktop ones:
 | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | yes (static) | no |
 | `x86_64-apple-darwin`, `aarch64-apple-darwin` | yes | yes |
 | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | yes | yes |
+
+The command line client, agent included, is also built for 32-bit Windows
+(`i686-pc-windows-msvc`, with the server), 32-bit x86 and ARM Linux (Raspberry
+Pi included), RISC-V and POWER Linux, and FreeBSD on x86-64. On FreeBSD start
+`easybackup agent run` from an rc script; `agent install` does not support it.
 
 Platform differences are handled rather than ignored: Unix permission bits and
 symlinks are stored and reapplied, Windows restores what it can and reports what
@@ -271,8 +373,8 @@ anything you cannot afford to lose.
 - **Repositories share one object store.** Deduplication spans every
   repository, so two machines backing up the same file store it once — and a
   client can tell whether a given chunk already exists on the server.
-- **No TLS, no rate limits, no quotas, no audit log.** Terminate TLS in a
-  reverse proxy and put the server on a network you trust.
+- **No rate limits, no quotas, no audit log.** Put the server on a network you
+  trust, or behind something that provides them.
 
 **What a snapshot records**
 
@@ -290,9 +392,11 @@ anything you cannot afford to lose.
 
 **Running backups**
 
-- **No scheduler and no agent.** Nothing runs in the background on a client;
-  drive `easybackup backup` from cron, a systemd timer or launchd. There are
-  examples in [deploy/](deploy).
+- **Nothing is managed centrally.** Schedules are set on each client. The server
+  does not know what a client is supposed to back up, and does not tell anyone
+  when one goes quiet.
+- **No notifications.** A failing job shows up in `job list`, the desktop app
+  and the agent's log, but nobody gets an email.
 - **No local index.** Every run re-reads and re-hashes every file, so a backup
   of a large tree is I/O-bound even when nothing changed. Unchanged data is not
   uploaded — but it is read.
@@ -304,7 +408,9 @@ anything you cannot afford to lose.
 **Managing snapshots**
 
 - **No retention policies.** `forget` deletes one snapshot at a time; there is
-  no "keep the last 7 daily, 4 weekly".
+  no "keep the last 7 daily, 4 weekly". Scheduled jobs therefore add snapshots
+  forever. Unchanged data costs nothing extra, but changed and deleted files are
+  kept until you forget the snapshots that hold them.
 - **No repository deletion or renaming**, and no way to move a snapshot between
   repositories.
 - **No diff between snapshots**, and no mount or FUSE view of one.

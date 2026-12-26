@@ -334,6 +334,9 @@ impl From<StoreError> for ApiError {
         match error {
             StoreError::NotFound(what) => ApiError(StatusCode::NOT_FOUND, what),
             StoreError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message),
+            error @ StoreError::MissingChunks(_) => {
+                ApiError(StatusCode::CONFLICT, error.to_string())
+            }
             StoreError::HashMismatch => ApiError(
                 StatusCode::BAD_REQUEST,
                 "chunk contents do not match the address they were uploaded under".into(),

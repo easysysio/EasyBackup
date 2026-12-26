@@ -33,6 +33,35 @@ pub fn new_snapshot_id() -> String {
     format!("{stamp}-{suffix}")
 }
 
+/// Replaces a file in one step, readable by its owner only.
+///
+/// The agent re-reads files the CLI and the desktop app write, so none of them
+/// may ever see half of one.
+pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}-{counter}.tmp", std::process::id()));
+    let temp = path.with_file_name(name);
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&temp).and_then(|mut file| {
+        file.write_all(data)?;
+        file.sync_all()
+    });
+    written.and_then(|()| std::fs::rename(&temp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
+}
+
 /// Human-readable byte counts, e.g. `1.4 GiB`.
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];

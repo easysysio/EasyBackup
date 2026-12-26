@@ -56,7 +56,7 @@
           <h2>Maintenance</h2>
           <p class="muted">
             Garbage collection deletes chunks that no snapshot references any more. Chunks
-            written in the last hour are spared, so it is safe to run while a backup is in
+            used by a backup in the last day are spared, so it is safe to run while one is in
             flight.
           </p>
           <button id="run-gc" class="danger">Collect garbage</button>

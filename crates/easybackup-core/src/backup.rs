@@ -266,6 +266,11 @@ fn scan(
     while let Some((dir, prefix)) = queue.pop() {
         let read_dir = match std::fs::read_dir(&dir) {
             Ok(read_dir) => read_dir,
+            // An unreadable subdirectory is worth a warning. An unreadable root
+            // would store an empty snapshot and call it a backup.
+            Err(error) if dir == root => {
+                return Err(error).path_context("read the directory", &dir);
+            }
             Err(error) => {
                 warnings.push(format!("skipped {}: {error}", dir.display()));
                 continue;
@@ -409,5 +414,27 @@ impl<'a> Uploader<'a> {
             self.known_present.insert(hash);
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_source_is_an_error_not_an_empty_backup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("private");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads everything regardless, so there is nothing to test there.
+        if std::fs::read_dir(&source).is_ok() {
+            return;
+        }
+        let mut warnings = Vec::new();
+        assert!(scan(&source, &PatternSet::default(), false, &mut warnings).is_err());
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

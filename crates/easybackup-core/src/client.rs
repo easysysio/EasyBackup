@@ -1,10 +1,14 @@
 //! Blocking HTTP client for the EasyBackup server.
 
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use ureq::Body;
-use ureq::http::Response;
+use ureq::http::{Response, Uri};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{ConnectProxyConnector, Connector, TcpConnector};
 
 use crate::chunker::hash_chunk;
 use crate::error::{Error, Result};
@@ -15,29 +19,68 @@ use crate::protocol::{
     ErrorBody, GcReport, MissingChunksRequest, MissingChunksResponse, RepoInfo, ServerInfo,
     ServerStats,
 };
+use crate::tls::{Fingerprint, Observed, TlsConnector};
 
 /// Chunks are at most a few MiB, but manifests of large trees can be big.
 const MAX_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
 const RETRIES: u32 = 3;
+
+/// Which servers a [`Client`] is willing to talk to.
+#[derive(Debug, Clone, Default)]
+pub struct Trust {
+    /// Accept exactly this certificate, instead of ones from public authorities.
+    pub fingerprint: Option<Fingerprint>,
+    /// Allow `http://` to other machines, sending the token and the files in
+    /// the clear. Only sensible inside a VPN or another encrypted tunnel.
+    pub allow_http: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct Client {
     agent: ureq::Agent,
     base_url: String,
     token: Option<String>,
+    trust: Trust,
+    observed: Arc<Mutex<Observed>>,
 }
 
 impl Client {
+    /// A client that trusts servers with a publicly signed certificate.
     pub fn new(base_url: &str, token: Option<String>) -> Result<Self> {
+        Self::with_trust(base_url, token, Trust::default())
+    }
+
+    pub fn with_trust(base_url: &str, token: Option<String>, trust: Trust) -> Result<Self> {
         let base_url = normalize_base_url(base_url)?;
+        if !trust.allow_http && base_url.starts_with("http://") && !is_loopback(&base_url) {
+            return Err(Error::Config(format!(
+                "refusing to use {base_url}: over http:// the access token and every file would \
+                 cross the network unencrypted. Use https://, or allow it explicitly with \
+                 `easybackup config set --allow-http true` if a VPN already protects this link"
+            )));
+        }
+
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(300)))
             .timeout_connect(Some(Duration::from_secs(15)))
             // We want the response body of a failure, not just its status code.
             .http_status_as_error(false)
+            // The server never redirects, and following one could leave TLS behind.
+            .max_redirects(0)
             .user_agent(concat!("easybackup/", env!("CARGO_PKG_VERSION")))
             .build();
-        Ok(Self { agent: ureq::Agent::new_with_config(config), base_url, token })
+        let observed = Arc::new(Mutex::new(Observed::default()));
+        let connector =
+            ().chain(ConnectProxyConnector::default())
+                .chain(TcpConnector::default())
+                .chain(TlsConnector::new(trust.fingerprint, observed.clone())?);
+        let agent = ureq::Agent::with_parts(config, connector, DefaultResolver::default());
+        Ok(Self { agent, base_url, token, trust, observed })
+    }
+
+    /// Fingerprint of the certificate the server last presented, trusted or not.
+    pub fn server_fingerprint(&self) -> Option<Fingerprint> {
+        self.observed.lock().unwrap_or_else(|e| e.into_inner()).fingerprint
     }
 
     pub fn base_url(&self) -> &str {
@@ -72,8 +115,10 @@ impl Client {
         let url = self.url(&format!("/v1/repos/{repo}/chunks/missing"));
         let body = MissingChunksRequest { hashes: hashes.to_vec() };
         let response: MissingChunksResponse = self.retry(|| {
-            let res =
-                self.authorize(self.agent.post(&url)).send_json(&body).map_err(transport_error)?;
+            let res = self
+                .authorize(self.agent.post(&url))
+                .send_json(&body)
+                .map_err(|e| self.transport_error(e))?;
             read_json(res)
         })?;
         Ok(response.missing)
@@ -87,7 +132,7 @@ impl Client {
                 .authorize(self.agent.put(&url))
                 .content_type("application/octet-stream")
                 .send(data)
-                .map_err(transport_error)?;
+                .map_err(|e| self.transport_error(e))?;
             check_status(res).map(|_| ())
         })
     }
@@ -97,7 +142,8 @@ impl Client {
         validate_hash(hash)?;
         let url = self.url(&format!("/v1/chunks/{hash}"));
         let data = self.retry(|| {
-            let res = self.authorize(self.agent.get(&url)).call().map_err(transport_error)?;
+            let res =
+                self.authorize(self.agent.get(&url)).call().map_err(|e| self.transport_error(e))?;
             let mut res = check_status(res)?;
             res.body_mut()
                 .with_config()
@@ -124,7 +170,8 @@ impl Client {
         let url = self
             .url(&format!("/v1/repos/{repo}/snapshots/{id}/file?path={}", percent_encode(path)));
         self.retry(|| {
-            let res = self.authorize(self.agent.get(&url)).call().map_err(transport_error)?;
+            let res =
+                self.authorize(self.agent.get(&url)).call().map_err(|e| self.transport_error(e))?;
             let mut res = check_status(res)?;
             res.body_mut()
                 .with_config()
@@ -141,7 +188,7 @@ impl Client {
             let res = self
                 .authorize(self.agent.post(&url))
                 .send_json(snapshot)
-                .map_err(transport_error)?;
+                .map_err(|e| self.transport_error(e))?;
             read_json(res)
         })
     }
@@ -168,7 +215,10 @@ impl Client {
         validate_snapshot_id(id)?;
         let url = self.url(&format!("/v1/repos/{repo}/snapshots/{id}"));
         self.retry(|| {
-            let res = self.authorize(self.agent.delete(&url)).call().map_err(transport_error)?;
+            let res = self
+                .authorize(self.agent.delete(&url))
+                .call()
+                .map_err(|e| self.transport_error(e))?;
             check_status(res).map(|_| ())
         })
     }
@@ -176,7 +226,10 @@ impl Client {
     /// Deletes chunks that no snapshot references any more.
     pub fn collect_garbage(&self) -> Result<GcReport> {
         let url = self.url("/v1/maintenance/gc");
-        let res = self.authorize(self.agent.post(&url)).send_empty().map_err(transport_error)?;
+        let res = self
+            .authorize(self.agent.post(&url))
+            .send_empty()
+            .map_err(|e| self.transport_error(e))?;
         read_json(res)
     }
 
@@ -187,7 +240,8 @@ impl Client {
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         let url = self.url(path);
         self.retry(|| {
-            let res = self.authorize(self.agent.get(&url)).call().map_err(transport_error)?;
+            let res =
+                self.authorize(self.agent.get(&url)).call().map_err(|e| self.transport_error(e))?;
             read_json(res)
         })
     }
@@ -197,6 +251,31 @@ impl Client {
             Some(token) => request.header("Authorization", &format!("Bearer {token}")),
             None => request,
         }
+    }
+
+    /// Explains a request that got no response at all.
+    fn transport_error(&self, error: ureq::Error) -> Error {
+        let refused = self.observed.lock().unwrap_or_else(|e| e.into_inner()).refused.take();
+        if let (Some(reason), Some(fingerprint)) = (refused, self.server_fingerprint()) {
+            return Error::UntrustedServer {
+                url: self.base_url.clone(),
+                fingerprint,
+                pinned: self.trust.fingerprint,
+                reason,
+            };
+        }
+
+        let text = error.to_string();
+        let hint = if text.contains("InvalidContentType") {
+            " (the server answered without TLS; if it was started with --no-tls, use http://)"
+        } else if self.base_url.starts_with("http://")
+            && !matches!(&error, ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            " (EasyBackup servers use https:// unless started with --no-tls)"
+        } else {
+            ""
+        };
+        Error::Transport(format!("{text}{hint}"))
     }
 
     /// Backups run for a long time over links that hiccup; retry the transient
@@ -240,21 +319,25 @@ fn check_status(mut response: Response<Body>) -> Result<Response<Body>> {
     Err(Error::Server { status, message })
 }
 
-fn transport_error(error: ureq::Error) -> Error {
-    Error::Transport(error.to_string())
-}
-
 fn normalize_base_url(input: &str) -> Result<String> {
     let trimmed = input.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(Error::Config("server address is empty".into()));
     }
     let url =
-        if trimmed.contains("://") { trimmed.to_string() } else { format!("http://{trimmed}") };
+        if trimmed.contains("://") { trimmed.to_string() } else { format!("https://{trimmed}") };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(Error::Config(format!("server address must be http or https, got `{input}`")));
     }
     Ok(url)
+}
+
+/// True when the address cannot leave this machine.
+fn is_loopback(url: &str) -> bool {
+    let Ok(uri) = url.parse::<Uri>() else { return false };
+    let host = uri.host().unwrap_or_default().trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
 }
 
 /// Percent-encodes a value for use in a query string.
@@ -283,10 +366,27 @@ mod tests {
 
     #[test]
     fn base_urls_get_a_scheme_and_lose_trailing_slashes() {
-        assert_eq!(normalize_base_url("example.com:8787/").unwrap(), "http://example.com:8787");
+        assert_eq!(normalize_base_url("example.com:8787/").unwrap(), "https://example.com:8787");
         assert_eq!(normalize_base_url(" https://backup.lan/ ").unwrap(), "https://backup.lan");
         assert!(normalize_base_url("").is_err());
         assert!(normalize_base_url("ftp://backup.lan").is_err());
+    }
+
+    #[test]
+    fn plain_http_is_refused_beyond_this_machine() {
+        for local in ["http://localhost:8787", "http://127.0.0.1:1", "http://[::1]:8787"] {
+            assert!(Client::new(local, None).is_ok(), "{local} should be allowed");
+        }
+        for remote in [
+            "http://backup.lan:8787",
+            "http://192.168.1.5",
+            "http://127.0.0.1.example.com",
+            "http://localhost@example.com",
+        ] {
+            assert!(Client::new(remote, None).is_err(), "{remote} should be refused");
+        }
+        let trust = Trust { allow_http: true, ..Trust::default() };
+        assert!(Client::with_trust("http://backup.lan:8787", None, trust).is_ok());
     }
 
     #[test]

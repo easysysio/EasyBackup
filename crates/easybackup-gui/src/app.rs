@@ -2,14 +2,20 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
+use easybackup_core::agent::{self, ClientFiles, State};
 use easybackup_core::backup::BackupOptions;
 use easybackup_core::chunker::ChunkConfig;
-use easybackup_core::config::ClientConfig;
+use easybackup_core::client::Trust;
+use easybackup_core::config::{BackupJob, ClientConfig};
 use easybackup_core::manifest::{EntryKind, Snapshot, SnapshotSummary};
 use easybackup_core::pattern::PatternSet;
 use easybackup_core::protocol::{ServerInfo, ServerStats};
 use easybackup_core::restore::RestoreOptions;
+use easybackup_core::schedule::Schedule;
+use easybackup_core::service::{Scope, Service};
+use easybackup_core::tls::Fingerprint;
 use easybackup_core::util::{format_bytes, format_local_time};
 use easybackup_core::{Client, VERSION};
 
@@ -18,22 +24,54 @@ use crate::worker::{self, Event, Job};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Backup,
+    Schedule,
     Snapshots,
     Restore,
     Server,
 }
 
-/// Something irreversible, waiting for the user to say yes.
+/// Something with consequences, waiting for the user to say yes.
 struct Confirmation {
     question: String,
-    job: Job,
+    action: Action,
 }
+
+enum Action {
+    Run(Job),
+    Trust(Fingerprint),
+    RemoveJob(String),
+}
+
+/// One row of the schedule, as last read from disk.
+struct ScheduledJob {
+    job: BackupJob,
+    last: String,
+    next: String,
+    error: Option<String>,
+}
+
+/// What the Schedule tab shows. The agent and the CLI change these files too,
+/// so it is re-read every couple of seconds rather than kept.
+struct ScheduleView {
+    read_at: Instant,
+    jobs: Vec<ScheduledJob>,
+    agent_running: bool,
+    agent_installed: bool,
+    error: Option<String>,
+}
+
+const SCHEDULE_REFRESH: Duration = Duration::from_secs(2);
+
+const SCHEDULE_PRESETS: [&str; 6] =
+    ["hourly", "every 6h", "daily 02:00", "daily 13:00", "weekdays 18:00", "weekly sun 03:00"];
 
 pub struct App {
     // Connection
     server: String,
     token: String,
     repo: String,
+    fingerprint: Option<String>,
+    allow_http: bool,
     client: Option<Client>,
     info: Option<ServerInfo>,
     stats: Option<ServerStats>,
@@ -44,6 +82,14 @@ pub struct App {
     excludes: String,
     follow_symlinks: bool,
     dry_run: bool,
+
+    // Schedule
+    files: Option<ClientFiles>,
+    schedule: Option<ScheduleView>,
+    job_name: String,
+    job_path: String,
+    job_schedule: String,
+    job_excludes: String,
 
     // Restore form
     target: String,
@@ -66,11 +112,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: ClientConfig) -> Self {
+    pub fn new(config: ClientConfig, ctx: &egui::Context) -> Self {
         let mut app = Self {
             server: config.server.clone().unwrap_or_default(),
             token: config.token.clone().unwrap_or_default(),
             repo: config.repo.clone().unwrap_or_default(),
+            fingerprint: config.fingerprint.clone(),
+            allow_http: config.allow_http,
             client: None,
             info: None,
             stats: None,
@@ -79,6 +127,12 @@ impl App {
             excludes: config.excludes.join("\n"),
             follow_symlinks: false,
             dry_run: false,
+            files: ClientConfig::path().ok().map(ClientFiles::new),
+            schedule: None,
+            job_name: String::new(),
+            job_path: String::new(),
+            job_schedule: "daily 02:00".into(),
+            job_excludes: String::new(),
             target: String::new(),
             include: String::new(),
             overwrite: false,
@@ -95,7 +149,7 @@ impl App {
         };
         // A configured client can go straight to showing what is on the server.
         if !app.server.is_empty() {
-            app.start(Job::Connect, None);
+            app.start(Job::Connect, Some(ctx));
         }
         app
     }
@@ -108,7 +162,14 @@ impl App {
             return Some(client.clone());
         }
         let token = (!self.token.trim().is_empty()).then(|| self.token.trim().to_string());
-        match Client::new(&self.server, token) {
+        let trust = match self.fingerprint.as_deref().map(str::parse).transpose() {
+            Ok(fingerprint) => Trust { fingerprint, allow_http: self.allow_http },
+            Err(error) => {
+                self.fail(error.to_string());
+                return None;
+            }
+        };
+        match Client::with_trust(&self.server, token, trust) {
             Ok(client) => {
                 self.client = Some(client.clone());
                 Some(client)
@@ -184,6 +245,7 @@ impl App {
                     self.progress = Some((text, fraction));
                 }
                 Event::BackupFinished(outcome) => {
+                    self.schedule = None;
                     let stats = &outcome.summary.stats;
                     self.note(format!(
                         "snapshot {} stored — {} files, {} of data, {} uploaded{}",
@@ -229,26 +291,135 @@ impl App {
                     ));
                     self.start(Job::Connect, Some(ctx));
                 }
-                Event::Failed(message) => self.fail(message),
+                Event::AgentChanged(message) => {
+                    self.schedule = None;
+                    self.note(message);
+                }
+                Event::Untrusted { fingerprint, changed } => {
+                    self.client = None;
+                    self.fail("the server's certificate is not trusted".into());
+                    let warning = if changed {
+                        "WARNING: this server's certificate has changed since you trusted it. \
+                         Someone may be impersonating it.\n\n"
+                    } else {
+                        ""
+                    };
+                    self.confirmation = Some(Confirmation {
+                        question: format!(
+                            "{warning}{} presents a certificate with this fingerprint:\n\n\
+                             {fingerprint}\n\n\
+                             The server prints its fingerprint when it starts. Confirm only if \
+                             they are the same.",
+                            self.server.trim()
+                        ),
+                        action: Action::Trust(fingerprint),
+                    });
+                }
+                Event::Failed(message) => {
+                    self.schedule = None;
+                    self.fail(message);
+                }
+            }
+        }
+    }
+
+    /// Applies `change` to the config file, leaving the rest of it alone: the
+    /// CLI edits it too, and it holds things this window does not show.
+    fn edit_config(
+        &mut self,
+        change: impl FnOnce(&mut ClientConfig) -> easybackup_core::Result<()>,
+    ) -> bool {
+        let result = ClientConfig::path().and_then(|path| {
+            let mut config = ClientConfig::stored_at(&path)?;
+            change(&mut config)?;
+            config.save_to(&path)
+        });
+        self.schedule = None;
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.fail(error.to_string());
+                false
             }
         }
     }
 
     fn save_settings(&mut self) {
-        let config = ClientConfig {
-            server: (!self.server.trim().is_empty()).then(|| self.server.trim().to_string()),
-            token: (!self.token.trim().is_empty()).then(|| self.token.trim().to_string()),
-            repo: self.repo_name(),
-            excludes: split_lines(&self.excludes),
-        };
-        match config.save() {
-            Ok(()) => match ClientConfig::path() {
-                Ok(path) => self.note(format!("settings saved to {}", path.display())),
-                Err(_) => self.note("settings saved".into()),
-            },
-            Err(error) => self.fail(error.to_string()),
+        let server = self.server.trim().to_string();
+        let token = (!self.token.trim().is_empty()).then(|| self.token.trim().to_string());
+        let repo = self.repo_name();
+        let excludes = split_lines(&self.excludes);
+        let fingerprint = self.fingerprint.clone();
+        let saved = self.edit_config(|config| {
+            config.server = (!server.is_empty()).then_some(server);
+            config.token = token;
+            config.repo = repo;
+            config.excludes = excludes;
+            config.fingerprint = fingerprint;
+            Ok(())
+        });
+        if saved {
+            self.note("settings saved".into());
         }
     }
+
+    /// Pins a certificate the user has compared, and tries again.
+    fn trust(&mut self, fingerprint: Fingerprint, ctx: &egui::Context) {
+        self.fingerprint = Some(fingerprint.to_string());
+        self.client = None;
+        self.save_settings();
+        self.start(Job::Connect, Some(ctx));
+    }
+
+    fn schedule_view(&mut self) -> Option<&ScheduleView> {
+        let files = self.files.as_ref()?;
+        if self.schedule.as_ref().is_none_or(|view| view.read_at.elapsed() > SCHEDULE_REFRESH) {
+            // Asking the system about services is slow, and only we change that.
+            let installed = match &self.schedule {
+                Some(view) => view.agent_installed,
+                None => Service::is_installed(Scope::User),
+            };
+            self.schedule = Some(read_schedule(files, installed));
+        }
+        self.schedule.as_ref()
+    }
+}
+
+fn read_schedule(files: &ClientFiles, agent_installed: bool) -> ScheduleView {
+    let mut view = ScheduleView {
+        read_at: Instant::now(),
+        jobs: Vec::new(),
+        agent_running: agent::is_running(files),
+        agent_installed,
+        error: None,
+    };
+    let config = match ClientConfig::stored_at(&files.config) {
+        Ok(config) => config,
+        Err(error) => {
+            view.error = Some(error.to_string());
+            return view;
+        }
+    };
+    let state = State::load(files);
+    let now = jiff::Zoned::now();
+    for job in config.jobs {
+        let status = state.status(&job);
+        view.jobs.push(ScheduledJob {
+            last: match &status.last_started {
+                Some(at) => format_local_time(&at.to_string()),
+                None => "never".into(),
+            },
+            next: match agent::next_run(&job, &status, &now) {
+                Ok(None) => "paused".into(),
+                Ok(Some(at)) if at <= now => "now".into(),
+                Ok(Some(at)) => at.strftime("%Y-%m-%d %H:%M").to_string(),
+                Err(error) => error.to_string(),
+            },
+            error: status.last_error,
+            job,
+        });
+    }
+    view
 }
 
 impl eframe::App for App {
@@ -261,6 +432,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Backup, "Back up");
+                ui.selectable_value(&mut self.tab, Tab::Schedule, "Schedule");
                 ui.selectable_value(&mut self.tab, Tab::Snapshots, "Snapshots");
                 ui.selectable_value(&mut self.tab, Tab::Restore, "Restore");
                 ui.selectable_value(&mut self.tab, Tab::Server, "Server");
@@ -268,6 +440,7 @@ impl eframe::App for App {
             ui.separator();
             match self.tab {
                 Tab::Backup => self.backup_tab(ui, &ctx),
+                Tab::Schedule => self.schedule_tab(ui, &ctx),
                 Tab::Snapshots => self.snapshots_tab(ui, &ctx),
                 Tab::Restore => self.restore_tab(ui, &ctx),
                 Tab::Server => self.server_tab(ui, &ctx),
@@ -283,11 +456,16 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Server");
-            ui.add(
+            let server = ui.add(
                 egui::TextEdit::singleline(&mut self.server)
                     .hint_text("https://backup.lan:8787")
                     .desired_width(220.0),
             );
+            if server.changed() {
+                // A pinned certificate belongs to one server only.
+                self.fingerprint = None;
+                self.client = None;
+            }
             ui.label("Token");
             ui.add(
                 egui::TextEdit::singleline(&mut self.token)
@@ -408,6 +586,200 @@ impl App {
         }
     }
 
+    fn schedule_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Keep "next run" and the agent's status current while they are on screen.
+        ctx.request_repaint_after(SCHEDULE_REFRESH);
+        let idle = self.busy.is_none();
+        let mut run = None;
+        let mut pause = None;
+        let mut remove = None;
+        let mut agent_job = None;
+
+        ui.add_space(6.0);
+        let files = self.files.clone();
+        let Some((view, files)) = self.schedule_view().zip(files) else {
+            ui.label("No config file location is available on this system.");
+            return;
+        };
+
+        ui.horizontal(|ui| {
+            ui.label("Background agent:");
+            if view.agent_running {
+                ui.label(egui::RichText::new("running").strong());
+            } else {
+                ui.colored_label(ui.visuals().warn_fg_color, "not running — nothing is automatic");
+            }
+            if !view.agent_running
+                && ui
+                    .add_enabled(idle, egui::Button::new("Install and start"))
+                    .on_hover_text("Runs scheduled backups whenever you are logged in")
+                    .clicked()
+            {
+                agent_job = Some(Job::InstallAgent { files: files.clone() });
+            }
+            if view.agent_installed && ui.add_enabled(idle, egui::Button::new("Remove")).clicked() {
+                agent_job = Some(Job::RemoveAgent);
+            }
+        });
+        if let Some(error) = &view.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        ui.separator();
+
+        if view.jobs.is_empty() {
+            ui.label(egui::RichText::new("No scheduled backups yet. Add a folder below.").weak());
+        } else {
+            egui::ScrollArea::both().max_height(260.0).show(ui, |ui| {
+                egui::Grid::new("jobs").striped(true).num_columns(6).show(ui, |ui| {
+                    for heading in ["Name", "Schedule", "Last run", "Next run", "", "Folder"] {
+                        ui.label(egui::RichText::new(heading).strong());
+                    }
+                    ui.end_row();
+                    for row in &view.jobs {
+                        let job = &row.job;
+                        ui.label(&job.name);
+                        ui.label(job.schedule.to_string());
+                        match &row.error {
+                            Some(error) => ui
+                                .colored_label(
+                                    ui.visuals().error_fg_color,
+                                    format!("{} failed", row.last),
+                                )
+                                .on_hover_text(error),
+                            None => ui.label(&row.last),
+                        };
+                        ui.label(&row.next);
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(idle, egui::Button::new("Run now").small()).clicked()
+                            {
+                                run = Some(job.name.clone());
+                            }
+                            let toggle = if job.paused { "Resume" } else { "Pause" };
+                            if ui.small_button(toggle).clicked() {
+                                pause = Some((job.name.clone(), !job.paused));
+                            }
+                            if ui.small_button("Remove").clicked() {
+                                remove = Some(job.name.clone());
+                            }
+                        });
+                        let path = job.path.display().to_string();
+                        ui.label(elide(&path, 48)).on_hover_text(&path);
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+
+        ui.separator();
+        self.new_job_form(ui);
+
+        if let Some(name) = run {
+            self.start(Job::RunScheduled { files, name }, Some(ctx));
+        }
+        if let Some((name, paused)) = pause {
+            self.edit_config(|config| {
+                config.job_mut(&name)?.paused = paused;
+                Ok(())
+            });
+        }
+        if let Some(name) = remove {
+            self.confirmation = Some(Confirmation {
+                question: format!(
+                    "Stop backing up `{name}`?\nThe snapshots it already made are kept."
+                ),
+                action: Action::RemoveJob(name),
+            });
+        }
+        if let Some(job) = agent_job {
+            // The agent works from the config file, not from this window.
+            self.save_settings();
+            self.start(job, Some(ctx));
+        }
+    }
+
+    fn new_job_form(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Back up another folder").strong());
+        egui::Grid::new("new-job").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            ui.label("Folder");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.job_path)
+                        .hint_text("/home/me/documents")
+                        .desired_width(340.0),
+                );
+                if ui.button("Browse…").clicked()
+                    && let Some(picked) = rfd::FileDialog::new().pick_folder()
+                {
+                    if self.job_name.trim().is_empty() {
+                        self.job_name = job_name_for(&picked);
+                    }
+                    self.job_path = picked.display().to_string();
+                }
+            });
+            ui.end_row();
+
+            ui.label("Name");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.job_name)
+                    .hint_text("documents")
+                    .desired_width(160.0),
+            );
+            ui.end_row();
+
+            ui.label("Schedule");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.job_schedule).desired_width(160.0));
+                egui::ComboBox::from_id_salt("presets").selected_text("Examples").show_ui(
+                    ui,
+                    |ui| {
+                        for preset in SCHEDULE_PRESETS {
+                            ui.selectable_value(&mut self.job_schedule, preset.into(), preset);
+                        }
+                    },
+                );
+            });
+            ui.end_row();
+
+            ui.label("Exclude");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.job_excludes)
+                    .hint_text("comma separated, e.g. *.tmp, node_modules")
+                    .desired_width(340.0),
+            );
+            ui.end_row();
+        });
+
+        let schedule = self.job_schedule.parse::<Schedule>();
+        if let Err(error) = &schedule {
+            ui.colored_label(ui.visuals().warn_fg_color, error.to_string());
+        }
+        let ready = schedule.is_ok()
+            && !self.job_name.trim().is_empty()
+            && !self.job_path.trim().is_empty()
+            && self.repo_name().is_some();
+        if ui.add_enabled(ready, egui::Button::new("Add")).clicked()
+            && let Ok(schedule) = schedule
+        {
+            let mut job = BackupJob::new(self.job_name.trim(), self.job_path.trim(), schedule);
+            job.excludes = split_commas(&self.job_excludes);
+            if !job.path.exists() {
+                self.fail(format!("{} does not exist", job.path.display()));
+                return;
+            }
+            self.save_settings();
+            let name = job.name.clone();
+            if self.edit_config(|config| config.add_job(job)) {
+                self.note(format!("{name} added"));
+                self.job_name.clear();
+                self.job_path.clear();
+                self.job_excludes.clear();
+            }
+        }
+        if self.repo_name().is_none() {
+            ui.label(egui::RichText::new("Set a repository above first.").weak());
+        }
+    }
+
     fn snapshots_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -471,7 +843,7 @@ impl App {
                 question: format!(
                     "Forget the snapshot from {created} in {repo}?\nIts data is freed by the next garbage collection."
                 ),
-                job: Job::Forget { repo, id },
+                action: Action::Run(Job::Forget { repo, id }),
             });
         }
 
@@ -607,7 +979,7 @@ impl App {
                         "Replace existing files in {}?\nFiles with the same paths will be overwritten.",
                         self.target.trim()
                     ),
-                    job,
+                    action: Action::Run(job),
                 });
             } else {
                 self.start(job, Some(ctx));
@@ -660,7 +1032,7 @@ impl App {
             self.confirmation = Some(Confirmation {
                 question: "Delete every chunk that no snapshot references?\nThis cannot be undone."
                     .into(),
-                job: Job::CollectGarbage,
+                action: Action::Run(Job::CollectGarbage),
             });
         }
         let _ = ctx;
@@ -688,7 +1060,15 @@ impl App {
             });
 
         match decision {
-            Some(true) => self.start(confirmation.job, Some(ctx)),
+            Some(true) => match confirmation.action {
+                Action::Run(job) => self.start(job, Some(ctx)),
+                Action::Trust(fingerprint) => self.trust(fingerprint, ctx),
+                Action::RemoveJob(name) => {
+                    if self.edit_config(|config| config.remove_job(&name).map(|_| ())) {
+                        self.note(format!("removed {name}"));
+                    }
+                }
+            },
             Some(false) => {}
             // Still open: put it back for the next frame.
             None => self.confirmation = Some(confirmation),
@@ -702,6 +1082,15 @@ fn split_lines(text: &str) -> Vec<String> {
 
 fn split_commas(text: &str) -> Vec<String> {
     text.split(',').map(str::trim).filter(|part| !part.is_empty()).map(str::to_string).collect()
+}
+
+/// Suggests a job name for a folder: its own name, minus what is not allowed.
+fn job_name_for(folder: &std::path::Path) -> String {
+    let name = folder.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    name.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 fn elide(text: &str, max: usize) -> String {
@@ -722,6 +1111,15 @@ mod tests {
         assert_eq!(split_lines(" a \n\n b \n"), vec!["a", "b"]);
         assert_eq!(split_commas("a, b ,,c"), vec!["a", "b", "c"]);
         assert!(split_commas("  ").is_empty());
+    }
+
+    #[test]
+    fn folders_suggest_valid_job_names() {
+        assert_eq!(
+            job_name_for(std::path::Path::new("/home/me/My Documents (old)")),
+            "my-documents-old"
+        );
+        assert_eq!(job_name_for(std::path::Path::new("/")), "");
     }
 
     #[test]

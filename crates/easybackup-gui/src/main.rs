@@ -34,6 +34,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "EasyBackup",
         options,
-        Box::new(move |_cc| Ok(Box::new(app::App::new(config)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(config, &cc.egui_ctx)))),
     )
 }

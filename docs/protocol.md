@@ -2,8 +2,8 @@
 
 Version 1.
 
-Clients talk to the server over plain HTTP with JSON bodies, except for chunk
-contents, which are sent as raw bytes. Everything is idempotent apart from
+Clients talk to the server over HTTPS (HTTP/1.1) with JSON bodies, except for
+chunk contents, which are sent as raw bytes. Everything is idempotent apart from
 creating and deleting snapshots, so a client that loses its connection can retry
 without thinking hard.
 
@@ -18,6 +18,12 @@ Authorization: Bearer <token>
 
 A missing or unrecognised token returns `401` with `{"error": "..."}`. Tokens are
 not scoped: any valid token can act on any repository.
+
+A client must establish that it is talking to the right server *before* sending
+the token. Servers usually have a self-signed certificate, so besides normal
+certificate validation a client should support pinning: accept exactly the
+certificate whose SHA-256 fingerprint (over the DER encoding) the user confirmed,
+whatever name it carries, and refuse any other.
 
 ## Names and addresses
 
@@ -63,7 +69,8 @@ The server also serves its web interface at `/`, with `/app.js` and
 `/styles.css`. Those three are the only non-`/v1` paths, they are unauthenticated
 (the page holds no data of its own), and `--no-web` removes them.
 
-Failures always carry `{"error": "<human readable>"}`.
+Failures always carry `{"error": "<human readable>"}`. Storing a snapshot that refers to chunks the
+server does not hold answers `409`; upload them and try again.
 
 ## Backing up
 
@@ -77,8 +84,8 @@ Failures always carry `{"error": "<human readable>"}`.
    `"id": ""`.
 
 Chunks may be uploaded long before the manifest that references them. Garbage
-collection spares any chunk written in the last hour, so an upload that is still
-in progress is safe.
+collection spares any chunk that was uploaded, or that `chunks/missing` reported
+as present, in the last 18 hours or more, so a backup still in progress is safe.
 
 ## Restoring
 
