@@ -11,6 +11,10 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
+  # Clippy and the audit, before anything is built.
+  checks:
+    uses: ./.github/workflows/checks.yml
+
   version:
     runs-on: ubuntu-latest
     outputs:
@@ -27,7 +31,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: version
+    needs: [version, checks]
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:

@@ -415,7 +415,7 @@ administrator can change the program the agent runs as root.
 | Fedora, RHEL, openSUSE | `easybackup-<version>-1.<arch>.rpm` | The command; x86_64, aarch64 |
 
 ```bash
-sudo apt install ./easybackup_0.1.0-1_amd64.deb
+sudo apt install ./easybackup_0.1.1-1_amd64.deb
 ```
 
 They are not signed with a certificate from Apple or Microsoft, so both systems
@@ -463,7 +463,8 @@ runner instead.
 
 ```bash
 cargo test --workspace     # unit tests plus the end-to-end suite
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo audit                # known vulnerabilities in the dependencies
 cargo fmt --all
 ```
 

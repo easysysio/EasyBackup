@@ -141,6 +141,16 @@ impl ServerCertVerifier for Verifier {
     }
 }
 
+/// The cryptography that both the client and the server use for TLS.
+///
+/// rustls deprecates `ring` because it lacks post-quantum key exchange, not
+/// because it is unsafe. The alternative, `aws-lc-rs`, is a much larger build in
+/// C for every platform, so moving to it is a decision of its own.
+#[allow(deprecated)]
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Wraps `https` connections in TLS, checking the server with [`Verifier`].
 #[derive(Debug)]
 pub(crate) struct TlsConnector {
@@ -151,7 +161,7 @@ impl TlsConnector {
     pub fn new(pinned: Option<Fingerprint>, observed: Arc<Mutex<Observed>>) -> Result<Self> {
         let setup = |e: &dyn fmt::Display| Error::other(format!("could not set up TLS: {e}"));
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crypto_provider();
         let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
         let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
             .build()
