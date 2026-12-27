@@ -433,7 +433,8 @@ sudo pkgutil --forget io.easysys.easybackup
 
 The release workflow builds all of them, and installs and tries each on a real
 machine before anything is published. It runs when a tag such as `v0.1.0` is
-pushed, or by hand from the Actions page. To build them yourself, see the
+pushed, or by hand from the Actions page. The notes of a release are its section
+in [CHANGELOG.md](CHANGELOG.md), which has to be there before the tag is pushed. To build them yourself, see the
 scripts in `packaging/`; `packaging/macos/build.sh` needs only a Mac and Rust.
 
 ## Platforms

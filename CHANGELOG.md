@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to EasyBackup are documented in this file, one line each.
+The section of a version becomes the notes of its GitHub release.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.1] — 2026-12-27
+
+### Security
+
+- Updated `rustls` to 0.23.49 (RUSTSEC-2026-0285, RUSTSEC-2026-0346, RUSTSEC-2026-0348, RUSTSEC-2026-0349).
+- Updated `rustls-webpki` to 0.103.17 (RUSTSEC-2026-0382).
+- Updated `webpki-roots` to 1.0.12 (RUSTSEC-2026-0381).
+- Updated `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659).
+- Updated `cookie` to 0.18.4 (RUSTSEC-2026-0594).
+- Updated `time` to 0.3.55 (RUSTSEC-2026-0009).
+- Updated `url` to 2.5.9 (RUSTSEC-2026-0592).
+- Updated `rustix` to 1.1.7 (RUSTSEC-2026-0486) and `tokio` to 1.55.1 (RUSTSEC-2026-0386).
+
+### Added
+
+- `cargo audit` runs on every push and every week, and a release is only built when it passes.
+- Release notes, with a line for each change.
+
+### Changed
+
+- `cargo clippy` must pass on Linux, macOS and Windows before a release is built.
+- Replaced withdrawn versions of `clipboard-win`, `pin-project-lite` and `serde`.
+
+## [0.1.0] — 2026-12-27
+
+The first release.
+
+### Added
+
+- Backups to a central server, which stores data that several files or machines have in common only once.
+- One client, `easybackup`: commands on every system, and a window on Windows and macOS.
+- Restoring whole snapshots or single files, from the command line, the window or the web page.
+- Folders to back up by hand or on a schedule, run by a background service.
+- HTTPS out of the box, with a certificate that each client confirms once by its fingerprint.
+- Registering a machine with a user name and password; it gets a token of its own.
+- User accounts: administrators see every machine, everybody else only their own.
+- Tokens that can back up and restore one machine, but cannot delete anything.
+- A web page for browsing backups, downloading files, and managing users and machines.
+- Installers for 64-bit Windows, macOS (Apple silicon and Intel) and Linux (`.deb` and `.rpm`, x86_64 and arm64).
+
+[Unreleased]: https://github.com/easysysio/EasyBackup/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/easysysio/EasyBackup/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/easysysio/EasyBackup/releases/tag/v0.1.0
