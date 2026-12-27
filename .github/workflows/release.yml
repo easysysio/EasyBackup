@@ -34,17 +34,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The client has a window on Windows and macOS, and commands only
-          # everywhere else.
-          - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-latest,  target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          # Few on purpose, until these have proven themselves. The client has a
+          # window on Windows and macOS, and commands only on Linux.
+          - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: macos-latest,   target: aarch64-apple-darwin }
-          - { os: macos-latest,   target: x86_64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
-          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
-          - { os: windows-latest, target: i686-pc-windows-msvc }
+          - { os: macos-latest,     target: aarch64-apple-darwin }
+          - { os: macos-latest,     target: x86_64-apple-darwin }
+          - { os: windows-latest,   target: x86_64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@v5
 
@@ -105,60 +101,22 @@ jobs:
             dist/*.deb
             dist/*.rpm
 
-  # Machines GitHub has no runners for, but which still have files to back up.
-  # Only the client, which includes the agent.
-  clients:
-    name: client ${{ matrix.target }}
-    needs: version
-    runs-on: ubuntu-latest
+  # Installs what was built, on real machines, before anybody else does.
+  linux:
+    name: test the Linux packages (${{ matrix.arch }})
+    needs: build
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - i686-unknown-linux-musl
-          - armv7-unknown-linux-musleabihf
-          - arm-unknown-linux-musleabihf
-          - riscv64gc-unknown-linux-gnu
-          - powerpc64le-unknown-linux-gnu
-          - x86_64-unknown-freebsd
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cross
-      - run: cross build --release --locked --target ${{ matrix.target }} -p easybackup
-      - name: Package
-        run: |
-          name="easybackup-${{ needs.version.outputs.version }}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/easybackup" README.md LICENSE "dist/$name/"
-          tar -czf "dist/$name.tar.gz" -C dist "$name"
-      # Debian has one name for both kinds of 32-bit ARM, so its package holds
-      # the build that runs on every Raspberry Pi.
-      - if: matrix.target == 'arm-unknown-linux-musleabihf' || startsWith(matrix.target, 'i686')
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deb
-      - if: matrix.target == 'arm-unknown-linux-musleabihf' || startsWith(matrix.target, 'i686')
-        run: cargo deb -p easybackup --no-build --no-strip --target ${{ matrix.target }} -o dist/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: easybackup-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.deb
-
-  # Installs what was built, on real machines, before anybody else does.
-  linux:
-    name: test the Linux packages
-    needs: build
-    runs-on: ubuntu-latest
+        include:
+          - { os: ubuntu-latest,    arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64 }
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          name: easybackup-x86_64-unknown-linux-musl
+          name: easybackup-${{ matrix.arch }}-unknown-linux-musl
           path: dist
       - name: Install, use and purge the deb
         run: |
@@ -219,18 +177,14 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          pattern: easybackup-*-pc-windows-msvc
+          name: easybackup-x86_64-pc-windows-msvc
           path: in
-          merge-multiple: true
       - name: Build
         shell: pwsh
         run: |
-          foreach ($pair in @("x64=x86_64", "arm64=aarch64", "x86=i686")) {
-            $name, $arch = $pair.Split("=")
-            Expand-Archive (Get-Item "in/*-$arch-pc-windows-msvc.zip") in
-            New-Item -ItemType Directory "bin/$name" | Out-Null
-            Copy-Item "in/*-$arch-pc-windows-msvc/easybackup.exe" "bin/$name/"
-          }
+          Expand-Archive (Get-Item in/*.zip) in
+          New-Item -ItemType Directory bin | Out-Null
+          Copy-Item in/*-x86_64-pc-windows-msvc/easybackup.exe bin/
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=${{ needs.version.outputs.version }}" "/DBinaries=$PWD\bin" packaging\windows\easybackup.iss
           if ($LASTEXITCODE) { exit 1 }
       - name: Install
@@ -268,7 +222,7 @@ jobs:
 
   publish:
     name: attach to the release
-    needs: [build, clients, linux, macos, windows]
+    needs: [build, linux, macos, windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

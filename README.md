@@ -409,9 +409,9 @@ administrator can change the program the agent runs as root.
 
 | System | File | Installs |
 | --- | --- | --- |
-| Windows 10 and later | `EasyBackup-<version>-windows-setup.exe` | Start menu entry and command; x64, arm64 and 32-bit in one |
+| 64-bit Windows 10 and later | `EasyBackup-<version>-windows-setup.exe` | Start menu entry and command |
 | macOS 11 and later | `EasyBackup-<version>-macos.pkg` | EasyBackup in Applications and the command; Apple silicon and Intel in one |
-| Debian, Ubuntu, Raspberry Pi OS | `easybackup_<version>-1_<arch>.deb` | The command; amd64, arm64, armhf, i386 |
+| Debian, Ubuntu, 64-bit Raspberry Pi OS | `easybackup_<version>-1_<arch>.deb` | The command; amd64, arm64 |
 | Fedora, RHEL, openSUSE | `easybackup-<version>-1.<arch>.rpm` | The command; x86_64, aarch64 |
 
 ```bash
@@ -438,20 +438,18 @@ scripts in `packaging/`; `packaging/macos/build.sh` needs only a Mac and Rust.
 
 ## Platforms
 
-Linux, macOS and Windows, on x86-64 and arm64. The CI workflow runs the full
+Linux, macOS and Windows, on 64-bit processors. The CI workflow runs the full
 test suite on all three operating systems. Releases ship the server and the client,
 which has a window on Windows and macOS:
 
-| Target | Server + client | Window |
+| System | Processor | Window |
 | --- | --- | --- |
-| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | yes | no |
-| `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | yes (static) | no |
-| `x86_64-apple-darwin`, `aarch64-apple-darwin` | yes | yes |
-| `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `i686-pc-windows-msvc` | yes | yes |
+| Linux | 64-bit Intel/AMD (`x86_64`) and 64-bit ARM (`aarch64`); static, so any distribution | no |
+| macOS | Apple silicon and Intel | yes |
+| Windows | 64-bit Intel/AMD; Windows 11 on ARM runs it too | yes |
 
-The client, agent included, is also built for 32-bit x86 and ARM Linux (Raspberry
-Pi included), RISC-V and POWER Linux, and FreeBSD on x86-64. On FreeBSD start
-`easybackup agent run` from an rc script; `agent install` does not support it.
+More will follow once these have proven themselves. The code is not tied to them,
+so other systems that Rust supports can be tried by building from source.
 
 Platform differences are handled rather than ignored: Unix permission bits and
 symlinks are stored and reapplied, Windows restores what it can and reports what

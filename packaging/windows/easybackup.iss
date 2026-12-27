@@ -2,8 +2,7 @@
 ;
 ;   iscc /DVersion=0.1.0 /DBinaries=<directory> packaging\windows\easybackup.iss
 ;
-; The directory holds x64\easybackup.exe, arm64\easybackup.exe and
-; x86\easybackup.exe; the installer picks the one for the machine.
+; The directory holds the x64 easybackup.exe, which Windows 11 on ARM runs too.
 
 #ifndef Version
   #error Pass /DVersion=<version>
@@ -23,7 +22,8 @@ DisableProgramGroupPage=yes
 DisableDirPage=auto
 ; The agent runs this program as SYSTEM, so only administrators may change it.
 PrivilegesRequired=admin
-ArchitecturesInstallIn64BitMode=x64compatible or arm64
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 ChangesEnvironment=yes
 UninstallDisplayIcon={app}\easybackup.ico
@@ -35,10 +35,8 @@ OutputDir=..\..\dist
 OutputBaseFilename=EasyBackup-{#Version}-windows-setup
 
 [Files]
-Source: "{#Binaries}\x64\easybackup.exe"; DestDir: "{app}"; Check: IsX64OS; Flags: ignoreversion
-Source: "{#Binaries}\arm64\easybackup.exe"; DestDir: "{app}"; Check: IsArm64; Flags: ignoreversion solidbreak
-Source: "{#Binaries}\x86\easybackup.exe"; DestDir: "{app}"; Check: IsX86OS; Flags: ignoreversion solidbreak
-Source: "easybackup.ico"; DestDir: "{app}"; Flags: ignoreversion solidbreak
+Source: "{#Binaries}\easybackup.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "easybackup.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
