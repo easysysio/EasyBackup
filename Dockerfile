@@ -7,7 +7,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-# Only the server is needed in the image; the CLI and GUI run on client machines.
+# Only the server is needed in the image; the client runs on the machines to back up.
 RUN cargo build --release --locked -p easybackup-server \
     && strip target/release/easybackup-server
 

@@ -1,6 +1,6 @@
 [package]
 name = "easybackup-cli"
-description = "Command line client for EasyBackup"
+description = "The EasyBackup client: commands, and a window on Windows and macOS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,3 +20,6 @@ clap.workspace = true
 jiff.workspace = true
 rpassword = "8"
 serde_json.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+easybackup-gui.workspace = true

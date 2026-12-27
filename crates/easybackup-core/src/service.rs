@@ -30,28 +30,17 @@ impl Scope {
 
 #[derive(Debug, Clone)]
 pub struct Service {
-    /// The `easybackup` command line binary.
+    /// The `easybackup` client.
     pub program: PathBuf,
     pub config: PathBuf,
     pub scope: Scope,
 }
 
 impl Service {
-    /// Finds the command line binary: this program, or the one shipped with it.
+    /// A service that runs this very program.
     pub fn new(config: &Path, scope: Scope) -> Result<Self> {
-        let current = std::env::current_exe()
+        let program = std::env::current_exe()
             .map_err(|e| Error::io("could not find this program's own location", e))?;
-        let program = if current.file_stem().is_some_and(|name| name == "easybackup") {
-            current
-        } else {
-            current.with_file_name(format!("easybackup{}", std::env::consts::EXE_SUFFIX))
-        };
-        if !program.is_file() {
-            return Err(Error::Config(format!(
-                "the agent needs the easybackup command line program, which is not at {}",
-                program.display()
-            )));
-        }
         let config =
             std::path::absolute(config).path_context("resolve the config file path", config)?;
         Ok(Self { program, config, scope })
@@ -69,6 +58,19 @@ impl Service {
             arguments.push("--background".into());
         }
         arguments
+    }
+
+    /// Whether root would be running a program that somebody else can swap for
+    /// another. Only known on Unix.
+    pub fn is_replaceable(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let owned_by_root = std::fs::metadata(&self.program).is_ok_and(|m| m.uid() == 0);
+            self.scope == Scope::System && !owned_by_root
+        }
+        #[cfg(not(unix))]
+        false
     }
 
     /// Installs the service and starts it, replacing an earlier installation.

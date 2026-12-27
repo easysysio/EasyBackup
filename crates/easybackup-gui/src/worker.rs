@@ -8,7 +8,6 @@ use std::sync::mpsc::Sender;
 use std::thread;
 
 use easybackup_core::Error;
-use easybackup_core::agent::{self, ClientFiles};
 use easybackup_core::backup::{self, BackupOptions, BackupOutcome, Progress};
 use easybackup_core::client::Client;
 use easybackup_core::manifest::{Snapshot, SnapshotSummary};
@@ -16,9 +15,10 @@ use easybackup_core::protocol::{
     GcReport, Identity, NewClientResponse, RegisterRequest, ServerInfo, ServerStats,
 };
 use easybackup_core::restore::{self, RestoreOptions, RestoreOutcome, RestoreProgress};
-use easybackup_core::service::{Scope, Service};
 use easybackup_core::tls::Fingerprint;
 use easybackup_core::util::format_bytes;
+
+use crate::helper::{Access, Operation, Reply, Settings};
 
 /// A request from the UI to the worker.
 pub enum Job {
@@ -43,15 +43,11 @@ pub enum Job {
     Register(Box<RegisterRequest>),
     /// Runs a scheduled job from the config file right away.
     RunScheduled {
-        files: ClientFiles,
+        access: Access,
         name: String,
     },
-    InstallAgent {
-        files: ClientFiles,
-    },
-    RemoveAgent {
-        files: ClientFiles,
-    },
+    InstallAgent(Access),
+    RemoveAgent(Access),
 }
 
 impl Job {
@@ -67,8 +63,8 @@ impl Job {
             Job::Register(request) => format!("registering {}…", request.name),
             Job::CollectGarbage => "collecting garbage…".into(),
             Job::RunScheduled { name, .. } => format!("running {name}…"),
-            Job::InstallAgent { .. } => "installing the background agent…".into(),
-            Job::RemoveAgent { .. } => "removing the background agent…".into(),
+            Job::InstallAgent(_) => "switching scheduled backups on…".into(),
+            Job::RemoveAgent(_) => "switching scheduled backups off…".into(),
         }
     }
 }
@@ -95,6 +91,8 @@ pub enum Event {
         fingerprint: Fingerprint,
         changed: bool,
     },
+    /// An administrator agreed.
+    Unlocked(Access, Box<Settings>),
     Failed(String),
 }
 
@@ -120,7 +118,20 @@ pub fn spawn(job: Job, client: Client, events: Sender<Event>, repaint: impl Fn()
     });
 }
 
+/// Asks for an administrator, without holding up the window meanwhile.
+pub fn unlock(events: Sender<Event>, repaint: impl Fn() + Send + 'static) {
+    thread::spawn(move || {
+        let unlocked = Access::unlock().and_then(|access| Ok((access.read(true)?, access)));
+        let _ = events.send(match unlocked {
+            Ok((settings, access)) => Event::Unlocked(access, Box::new(settings)),
+            Err(error) => Event::Failed(error.to_string()),
+        });
+        repaint();
+    });
+}
+
 fn execute(job: Job, client: &Client, send: &impl Fn(Event)) -> Result<(), Error> {
+    let progress = |text: String, fraction: Option<f32>| send(Event::Progress { text, fraction });
     match job {
         Job::Connect => {
             let info = client.info()?;
@@ -145,7 +156,7 @@ fn execute(job: Job, client: &Client, send: &impl Fn(Event)) -> Result<(), Error
             send(Event::Snapshot(Box::new(snapshot)));
         }
         Job::Backup(options) => {
-            let outcome = backup::backup(client, &options, &mut backup_progress(send))?;
+            let outcome = backup::backup(client, &options, &mut backup_progress(&progress))?;
             send(Event::BackupFinished(Box::new(outcome)));
         }
         Job::Restore { snapshot, options } => {
@@ -180,45 +191,42 @@ fn execute(job: Job, client: &Client, send: &impl Fn(Event)) -> Result<(), Error
             let registered = client.register(&request)?;
             send(Event::Registered(Box::new(registered)));
         }
-        Job::RunScheduled { files, name } => {
-            let outcome = agent::run_job(&files, &name, &mut backup_progress(send))?;
-            send(Event::BackupFinished(Box::new(outcome)));
+        Job::RunScheduled { access, name } => {
+            report(access.call(Operation::RunJob(name), &progress)?, send)
         }
-        Job::InstallAgent { files } => {
+        Job::InstallAgent(access) => {
             // Better to fail here than quietly in the agent's log.
             client.whoami()?;
-            Service::new(&files.config, Scope::for_config(&files.config))?.install()?;
-            send(Event::AgentChanged("the background agent is installed and running".into()));
+            report(access.call(Operation::InstallAgent, &progress)?, send);
         }
-        Job::RemoveAgent { files } => {
-            Service::uninstall(Scope::for_config(&files.config))?;
-            send(Event::AgentChanged("the background agent was removed".into()));
-        }
+        Job::RemoveAgent(access) => report(access.call(Operation::RemoveAgent, &progress)?, send),
     }
     Ok(())
 }
 
-fn backup_progress(send: &impl Fn(Event)) -> impl FnMut(Progress) + '_ {
+fn report(reply: Reply, send: &impl Fn(Event)) {
+    match reply {
+        Reply::BackedUp(outcome) => send(Event::BackupFinished(outcome)),
+        Reply::Done(message) => send(Event::AgentChanged(message)),
+        // Not answers to any of the above.
+        Reply::Settings(_) | Reply::Failed(_) | Reply::Progress { .. } => {}
+    }
+}
+
+/// Puts the progress of a backup into words, for a status bar.
+pub fn backup_progress(show: &dyn Fn(String, Option<f32>)) -> impl FnMut(Progress) + '_ {
     let mut uploaded = 0u64;
     move |progress| match progress {
-        Progress::Scanning => send(Event::Progress { text: "scanning…".into(), fraction: None }),
-        Progress::Scanned { entries, bytes } => send(Event::Progress {
-            text: format!("{entries} entries, {}", format_bytes(bytes)),
-            fraction: Some(0.0),
-        }),
-        Progress::File { path, index, total } => {
-            send(Event::Progress { text: path, fraction: Some(fraction(index, total)) })
+        Progress::Scanning => show("scanning…".into(), None),
+        Progress::Scanned { entries, bytes } => {
+            show(format!("{entries} entries, {}", format_bytes(bytes)), Some(0.0))
         }
+        Progress::File { path, index, total } => show(path, Some(fraction(index, total))),
         Progress::Uploaded { bytes } => {
             uploaded += bytes;
-            send(Event::Progress {
-                text: format!("uploaded {}", format_bytes(uploaded)),
-                fraction: None,
-            });
+            show(format!("uploaded {}", format_bytes(uploaded)), None);
         }
-        Progress::Storing => {
-            send(Event::Progress { text: "storing the manifest…".into(), fraction: Some(1.0) })
-        }
+        Progress::Storing => show("storing the manifest…".into(), Some(1.0)),
     }
 }
 

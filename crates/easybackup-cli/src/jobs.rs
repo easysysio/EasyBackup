@@ -286,7 +286,6 @@ pub fn agent_command(cli: &Cli, action: &AgentAction) -> Result<()> {
             service.install()?;
             println!("installed; the agent runs {}", service.program.display());
             println!("config       {}", service.config.display());
-            #[cfg(unix)]
             warn_if_replaceable(&service);
             if config.jobs.is_empty() {
                 println!("no jobs yet — add one with `easybackup job add <name> <directory>`");
@@ -335,12 +334,8 @@ pub fn agent_command(cli: &Cli, action: &AgentAction) -> Result<()> {
     }
 }
 
-/// Root would be running a program that somebody else can swap for another.
-#[cfg(unix)]
 fn warn_if_replaceable(service: &Service) {
-    use std::os::unix::fs::MetadataExt;
-    let owned_by_root = std::fs::metadata(&service.program).is_ok_and(|m| m.uid() == 0);
-    if service.scope == Scope::System && !owned_by_root {
+    if service.is_replaceable() {
         eprintln!(
             "warning: the agent runs as root, but {} belongs to another user, who could replace \
              it. Better: `sudo install -m 0755 \"{}\" /usr/local/bin/` and install the agent \

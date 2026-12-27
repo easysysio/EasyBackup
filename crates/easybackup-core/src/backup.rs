@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::chunker::{ChunkConfig, Chunker, hash_chunk};
 use crate::client::Client;
 use crate::error::{Error, IoContext, Result};
@@ -57,7 +59,7 @@ pub enum Progress {
     Storing,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupOutcome {
     pub summary: SnapshotSummary,
     /// Files that could not be read. The rest of the backup still completed.

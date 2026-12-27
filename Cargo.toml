@@ -17,6 +17,7 @@ authors = ["EasyBackup contributors"]
 
 [workspace.dependencies]
 easybackup-core = { path = "crates/easybackup-core", version = "0.1.0" }
+easybackup-gui = { path = "crates/easybackup-gui", version = "0.1.0" }
 
 anyhow = "1"
 blake3 = "1"

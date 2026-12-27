@@ -19,8 +19,9 @@ costs no extra space.
   re-uploads only what is genuinely missing.
 - **Restore anywhere.** Manifests store portable paths, so a backup taken on
   Linux restores on macOS or Windows.
-- **Three ways in.** A command line client, a desktop app, and a web interface
-  the server itself serves — the CLI and the desktop app share one engine.
+- **One client.** `easybackup` is a command line program on every system. On
+  Windows and macOS, starting it without a command opens a window that works
+  with the same settings. The server has a web interface of its own.
 - **No database.** The server keeps everything in one
   directory you can copy, snapshot, or replicate.
 
@@ -30,17 +31,15 @@ costs no extra space.
 | --- | --- | --- |
 | `crates/easybackup-core` | — | Chunking, manifests, the HTTP protocol, and the backup/restore engines |
 | `crates/easybackup-server` | `easybackup-server` | The storage server and its web interface |
-| `crates/easybackup-cli` | `easybackup` | The command line client |
-| `crates/easybackup-gui` | `easybackup-gui` | The desktop client |
+| `crates/easybackup-cli` | `easybackup` | The client |
+| `crates/easybackup-gui` | — | The client's window, on Windows and macOS |
 
 ```
    client machines                          server
- ┌──────────────────┐
- │ easybackup (CLI, │──┐
- │ scheduled agent) │  │  HTTPS + bearer token   ┌───────────────────────┐
- └──────────────────┘  ├────────────────────────►│ easybackup-server     │
- ┌──────────────────┐  │   chunks + manifests    │  objects/  (chunks)   │
- │ easybackup-gui   │──┘                         │  repos/    (snapshots)│
+ ┌──────────────────┐                            ┌───────────────────────┐
+ │ easybackup       │   HTTPS + bearer token     │ easybackup-server     │
+ │ (commands, agent,├───────────────────────────►│  objects/  (chunks)   │
+ │ window)          │   chunks + manifests       │  repos/    (snapshots)│
  └──────────────────┘                            └───────────────────────┘
 ```
 
@@ -115,9 +114,8 @@ administrator's terminal and no `sudo`; the file is
 
 The machine and its repository are named after the host; `--name` and `--repo`
 choose something else. For scripted installs there are `--user`,
-`--password-stdin` and `--fingerprint`. In the desktop app, fill in the server's
-address and click **Register…**; it cannot act as root, so it keeps its settings
-in your own account.
+`--password-stdin` and `--fingerprint`. On Windows and macOS you can do all of
+this in [the window](#the-window) instead.
 
 From then on every `easybackup` command on the machine uses that file, and needs
 `sudo`. A machine without one uses a file per user (`easybackup config path`
@@ -313,24 +311,38 @@ server to reassemble it from its chunks, so nothing needs to be installed on the
 machine you are sitting at.
 
 It is deliberately a viewer and a restorer, not a backup client: a web page
-cannot read the filesystem it would need to back up. Use the CLI or the desktop
-app for that, and for restoring a whole tree.
+cannot read the filesystem it would need to back up. Use the client for that,
+and for restoring a whole tree.
 
 The interface is built into the server binary — no separate files to deploy, no
 CDN, no network access beyond the server itself. `--no-web` turns it off.
 
-## Desktop app
+## The window
+
+On Windows and macOS, start the client without a command:
 
 ```bash
-cargo run --release -p easybackup-gui
+easybackup
 ```
 
-The window has five tabs: **Back up** (pick a folder, set excludes, watch
-progress), **Schedule** (choose folders and times, and install the agent),
+Other systems have the commands only; there, and over SSH, this prints the help.
+
+The window works with the same machine-wide settings as `sudo easybackup`, so
+what you register, add or change in one shows up in the other. Those settings
+belong to an administrator, so the window first asks you to **Unlock** them, and
+the system asks for an administrator's password. The window itself keeps your own
+rights: a helper process with administrator rights reads and writes the settings,
+runs the jobs and turns the schedule on or off, and ends with the window. **Back
+up** and **Restore** act as you, on files you can read and write.
+
+If you registered with a config file of your own before there was a machine-wide
+one, the window keeps using that, and `--config` picks another.
+
+There are five tabs: **Back up** (pick a folder, set excludes, watch
+progress), **Schedule** (choose folders and times, and turn the schedule on),
 **Snapshots** (browse snapshots and their contents, forget one),
 **Restore** (choose a target folder and an optional filter), and **Server**
-(totals and garbage collection). It reads and writes the same config file as the
-CLI, so configuring either one configures both.
+(totals and garbage collection).
 
 ## Storage layout
 
@@ -383,18 +395,17 @@ for the endpoints, the manifest schema and what a third-party client has to do.
 ## Platforms
 
 Linux, macOS and Windows, on x86-64 and arm64. The CI workflow runs the full
-test suite on all three operating systems. Releases ship the server and CLI for
-every target and the GUI for the desktop ones:
+test suite on all three operating systems. Releases ship the server and the client,
+which has a window on Windows and macOS:
 
-| Target | Server + CLI | GUI |
+| Target | Server + client | Window |
 | --- | --- | --- |
-| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | yes | yes |
+| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | yes | no |
 | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | yes (static) | no |
 | `x86_64-apple-darwin`, `aarch64-apple-darwin` | yes | yes |
-| `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | yes | yes |
+| `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `i686-pc-windows-msvc` | yes | yes |
 
-The command line client, agent included, is also built for 32-bit Windows
-(`i686-pc-windows-msvc`, with the server), 32-bit x86 and ARM Linux (Raspberry
+The client, agent included, is also built for 32-bit x86 and ARM Linux (Raspberry
 Pi included), RISC-V and POWER Linux, and FreeBSD on x86-64. On FreeBSD start
 `easybackup agent run` from an rc script; `agent install` does not support it.
 
@@ -432,7 +443,7 @@ anything you cannot afford to lose.
   deduplication saves.
 - **No scrub.** `verify` checks that every chunk a snapshot needs is *present*,
   not that it still hashes correctly, so bit rot on the server is not detected
-  in advance. The CLI and the desktop app do verify each chunk as they download
+  in advance. The client does verify each chunk as it downloads
   it, so corruption surfaces during a restore — the worst moment to learn about
   it. Downloads through the web interface are not verified client-side.
 - **No off-site copy, no replication.** Copying the data directory somewhere
@@ -470,7 +481,7 @@ anything you cannot afford to lose.
 - **Nothing is managed centrally.** Schedules are set on each client. The server
   does not know what a client is supposed to back up, and does not tell anyone
   when one goes quiet.
-- **No notifications.** A failing job shows up in `job list`, the desktop app
+- **No notifications.** A failing job shows up in `job list`, the window
   and the agent's log, but nobody gets an email.
 - **No local index.** Every run re-reads and re-hashes every file, so a backup
   of a large tree is I/O-bound even when nothing changed. Unchanged data is not
@@ -493,7 +504,7 @@ anything you cannot afford to lose.
 **The web interface**
 
 - **It cannot create backups.** A web page cannot read the filesystem it would
-  need to back up; that is what the CLI and desktop app are for.
+  need to back up; that is what the client is for.
 - **One file at a time.** There is no folder download, no zip of a whole
   snapshot, and no way to restore a tree with its permissions and timestamps
   from the browser.

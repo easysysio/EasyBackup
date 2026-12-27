@@ -16,18 +16,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The server and the CLI are built for every target. The GUI needs a
-          # desktop, so it is skipped on the static musl builds that exist for
-          # containers and appliances.
-          - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu,   gui: true,  cross: false }
-          - { os: ubuntu-latest,  target: x86_64-unknown-linux-musl,  gui: false, cross: true }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, gui: true, cross: false }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, gui: false, cross: true }
-          - { os: macos-latest,   target: aarch64-apple-darwin,       gui: true,  cross: false }
-          - { os: macos-latest,   target: x86_64-apple-darwin,        gui: true,  cross: false }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc,     gui: true,  cross: false }
-          - { os: windows-11-arm, target: aarch64-pc-windows-msvc,    gui: true,  cross: false }
-          - { os: windows-latest, target: i686-pc-windows-msvc,       gui: false, cross: true }
+          # The client has a window on Windows and macOS, and commands only
+          # everywhere else.
+          - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-latest,  target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest,   target: aarch64-apple-darwin }
+          - { os: macos-latest,   target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
+          - { os: windows-latest, target: i686-pc-windows-msvc }
     steps:
       - uses: actions/checkout@v5
 
@@ -36,11 +35,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y musl-tools
-          if [ "${{ matrix.gui }}" = "true" ]; then
-            sudo apt-get install --no-install-recommends -y \
-              libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
-              libxkbcommon-dev libwayland-dev
-          fi
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -51,12 +45,9 @@ jobs:
 
       - name: Build
         shell: bash
-        run: |
-          packages="-p easybackup-server -p easybackup-cli"
-          if [ "${{ matrix.gui }}" = "true" ]; then
-            packages="$packages -p easybackup-gui"
-          fi
-          cargo build --release --locked --target ${{ matrix.target }} $packages
+        run: >
+          cargo build --release --locked --target ${{ matrix.target }}
+          -p easybackup-server -p easybackup-cli
 
       - name: Package
         shell: bash
@@ -65,7 +56,7 @@ jobs:
           mkdir -p "dist/$name"
           suffix=""
           if [ "${{ runner.os }}" = "Windows" ]; then suffix=".exe"; fi
-          for binary in easybackup-server easybackup easybackup-gui; do
+          for binary in easybackup-server easybackup; do
             path="target/${{ matrix.target }}/release/${binary}${suffix}"
             if [ -f "$path" ]; then cp "$path" "dist/$name/"; fi
           done
@@ -85,7 +76,7 @@ jobs:
             dist/*.zip
 
   # Machines GitHub has no runners for, but which still have files to back up.
-  # Only the command line client, which includes the agent.
+  # Only the client, which includes the agent.
   clients:
     name: client ${{ matrix.target }}
     runs-on: ubuntu-latest

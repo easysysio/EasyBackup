@@ -129,6 +129,7 @@ impl ClientConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        require_administrator_for(path)?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).path_context("create the config directory", parent)?;
             if path == Self::system_path() {
@@ -145,6 +146,7 @@ impl ClientConfig {
     /// Fails if [`ClientConfig::save_to`] would, without changing the file. For
     /// use before doing something whose result must not be lost.
     pub fn check_writable(path: &Path) -> Result<()> {
+        require_administrator_for(path)?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).path_context("create the config directory", parent)?;
         }
@@ -155,8 +157,9 @@ impl ClientConfig {
     }
 
     /// The machine-wide config file, which `easybackup register` writes and an
-    /// agent running as a system service uses. Only an administrator can write it: whoever controls it decides
-    /// what a privileged process reads and where that is sent.
+    /// agent running as a system service uses. Only an administrator can write
+    /// it: whoever controls it decides what a privileged process reads and where
+    /// that is sent.
     pub fn system_path() -> PathBuf {
         if cfg!(windows) {
             let base = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
@@ -177,18 +180,6 @@ impl ClientConfig {
             return Ok(system);
         }
         Self::personal_path()
-    }
-
-    /// [`ClientConfig::path`], for a program that cannot ask for administrator
-    /// rights: the user's own file unless the machine's can be changed.
-    pub fn usable_path() -> Result<PathBuf> {
-        let path = Self::path()?;
-        if path == Self::system_path()
-            && std::fs::File::options().read(true).write(true).open(&path).is_err()
-        {
-            return Self::personal_path();
-        }
-        Ok(path)
     }
 
     /// The current user's own config file.
@@ -287,6 +278,27 @@ impl ClientConfig {
         crate::manifest::validate_repo_name(repo)?;
         Ok(repo.to_string())
     }
+}
+
+/// Windows lets anybody create the machine-wide directory, and whoever does
+/// owns it. So that has to be refused here; elsewhere the system does it.
+#[cfg(windows)]
+fn require_administrator_for(path: &Path) -> Result<()> {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn IsUserAnAdmin() -> i32;
+    }
+    // SAFETY: takes no arguments and only looks at this process's own rights.
+    if path != ClientConfig::system_path() || unsafe { IsUserAnAdmin() } != 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        .path_context("change the machine-wide config file", path)
+}
+
+#[cfg(not(windows))]
+fn require_administrator_for(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// `%ProgramData%` lets every user read what is in it and create files there,

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use easybackup_core::agent::{self, ClientFiles, State};
+use easybackup_core::agent::{self, ClientFiles};
 use easybackup_core::backup::BackupOptions;
 use easybackup_core::chunker::ChunkConfig;
 use easybackup_core::client::Trust;
@@ -14,11 +14,12 @@ use easybackup_core::pattern::PatternSet;
 use easybackup_core::protocol::{Identity, RegisterRequest, ServerInfo, ServerStats};
 use easybackup_core::restore::RestoreOptions;
 use easybackup_core::schedule::Schedule;
-use easybackup_core::service::{Scope, Service};
+use easybackup_core::service::Scope;
 use easybackup_core::tls::Fingerprint;
 use easybackup_core::util::{format_bytes, format_local_time, machine_name};
 use easybackup_core::{Client, VERSION};
 
+use crate::helper::{Access, Settings};
 use crate::worker::{self, Event, Job};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,17 +60,21 @@ struct ScheduledJob {
     error: Option<String>,
 }
 
-/// What the Schedule tab shows. The agent and the CLI change these files too,
+/// What the Schedule tab shows. The agent and the commands change this too,
 /// so it is re-read every couple of seconds rather than kept.
 struct ScheduleView {
     read_at: Instant,
     jobs: Vec<ScheduledJob>,
     agent_running: bool,
-    agent_installed: bool,
+    /// Unknown until it has been asked for.
+    agent_installed: Option<bool>,
     error: Option<String>,
 }
 
 const SCHEDULE_REFRESH: Duration = Duration::from_secs(2);
+
+const FOLDER_HINT: &str =
+    if cfg!(windows) { r"C:\Users\me\Documents" } else { "/Users/me/Documents" };
 
 const SCHEDULE_PRESETS: [&str; 7] = [
     "manual",
@@ -101,9 +106,9 @@ pub struct App {
     dry_run: bool,
 
     // Schedule
-    files: Option<ClientFiles>,
-    /// The machine-wide config file, if there is one this window cannot use.
-    off_limits: Option<PathBuf>,
+    files: ClientFiles,
+    /// `None` until an administrator has unlocked the machine's settings.
+    access: Option<Access>,
     schedule: Option<ScheduleView>,
     job_name: String,
     job_path: String,
@@ -132,26 +137,24 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: ClientConfig, ctx: &egui::Context) -> Self {
+    pub fn new(files: ClientFiles, ctx: &egui::Context) -> Self {
         let mut app = Self {
-            server: config.server.clone().unwrap_or_default(),
-            token: config.token.clone().unwrap_or_default(),
-            repo: config.repo.clone().unwrap_or_default(),
-            fingerprint: config.fingerprint.clone(),
-            allow_http: config.allow_http,
+            server: String::new(),
+            token: String::new(),
+            repo: String::new(),
+            fingerprint: None,
+            allow_http: false,
             client: None,
             info: None,
             identity: None,
             stats: None,
             source: String::new(),
             tags: String::new(),
-            excludes: config.excludes.join("\n"),
+            excludes: String::new(),
             follow_symlinks: false,
             dry_run: false,
-            off_limits: ClientConfig::path()
-                .ok()
-                .filter(|path| ClientConfig::usable_path().is_ok_and(|usable| usable != *path)),
-            files: ClientConfig::usable_path().ok().map(ClientFiles::new),
+            access: None,
+            files,
             schedule: None,
             job_name: String::new(),
             job_path: String::new(),
@@ -172,11 +175,40 @@ impl App {
             registration: None,
             events: channel(),
         };
-        // A configured client can go straight to showing what is on the server.
-        if !app.server.is_empty() {
-            app.start(Job::Connect, Some(ctx));
+        if let Some(access) = Access::direct(&app.files) {
+            let settings = access.read(true);
+            app.access = Some(access);
+            match settings {
+                Ok(settings) => app.adopt(settings, ctx),
+                // The window is still needed, to see what is wrong.
+                Err(error) => app.fail(error.to_string()),
+            }
         }
         app
+    }
+
+    /// Fills the window with the settings of this machine.
+    fn adopt(&mut self, settings: Settings, ctx: &egui::Context) {
+        let config = &settings.config;
+        self.server = config.server.clone().unwrap_or_default();
+        self.token = config.token.clone().unwrap_or_default();
+        self.repo = config.repo.clone().unwrap_or_default();
+        self.fingerprint = config.fingerprint.clone();
+        self.allow_http = config.allow_http;
+        self.excludes = config.excludes.join("\n");
+        self.client = None;
+        self.schedule = Some(ScheduleView::new(settings));
+        // A configured client can go straight to showing what is on the server.
+        if !self.server.is_empty() {
+            self.start(Job::Connect, Some(ctx));
+        }
+    }
+
+    fn unlock(&mut self, ctx: &egui::Context) {
+        self.busy = Some("waiting for an administrator…".into());
+        self.message = None;
+        let ctx = ctx.clone();
+        worker::unlock(self.events.0.clone(), move || ctx.request_repaint());
     }
 
     /// Builds a client from the current connection fields.
@@ -338,6 +370,11 @@ impl App {
                         self.start(Job::Connect, Some(ctx));
                     }
                 }
+                Event::Unlocked(access, settings) => {
+                    self.busy = None;
+                    self.access = Some(access);
+                    self.adopt(*settings, ctx);
+                }
                 Event::AgentChanged(message) => {
                     self.schedule = None;
                     self.note(message);
@@ -374,15 +411,16 @@ impl App {
     }
 
     /// Applies `change` to the config file, leaving the rest of it alone: the
-    /// CLI edits it too, and it holds things this window does not show.
+    /// commands edit it too, and it holds things this window does not show.
     fn edit_config(
         &mut self,
         change: impl FnOnce(&mut ClientConfig) -> easybackup_core::Result<()>,
     ) -> bool {
-        let result = ClientConfig::usable_path().and_then(|path| {
-            let mut config = ClientConfig::stored_at(&path)?;
+        let Some(access) = &self.access else { return false };
+        let result = access.read(false).and_then(|settings| {
+            let mut config = settings.config;
             change(&mut config)?;
-            config.save_to(&path)
+            access.write(config)
         });
         self.schedule = None;
         match result {
@@ -444,56 +482,72 @@ impl App {
     }
 
     fn schedule_view(&mut self) -> Option<&ScheduleView> {
-        let files = self.files.as_ref()?;
+        let access = self.access.as_ref()?;
         if self.schedule.as_ref().is_none_or(|view| view.read_at.elapsed() > SCHEDULE_REFRESH) {
             // Asking the system about services is slow, and only we change that.
-            let installed = match &self.schedule {
-                Some(view) => view.agent_installed,
-                None => Service::is_installed(Scope::for_config(&files.config)),
-            };
-            self.schedule = Some(read_schedule(files, installed));
+            let installed = self.schedule.as_ref().and_then(|view| view.agent_installed);
+            self.schedule = Some(match access.read(installed.is_none()) {
+                Ok(mut settings) => {
+                    settings.agent_installed = settings.agent_installed.or(installed);
+                    ScheduleView::new(settings)
+                }
+                Err(error) => ScheduleView {
+                    read_at: Instant::now(),
+                    jobs: Vec::new(),
+                    agent_running: false,
+                    agent_installed: installed,
+                    error: Some(error.to_string()),
+                },
+            });
         }
         self.schedule.as_ref()
     }
 }
 
-fn read_schedule(files: &ClientFiles, agent_installed: bool) -> ScheduleView {
-    let mut view = ScheduleView {
-        read_at: Instant::now(),
-        jobs: Vec::new(),
-        agent_running: agent::is_running(files),
-        agent_installed,
-        error: None,
-    };
-    let config = match ClientConfig::stored_at(&files.config) {
-        Ok(config) => config,
-        Err(error) => {
-            view.error = Some(error.to_string());
-            return view;
-        }
-    };
-    let state = State::load(files);
-    let now = jiff::Zoned::now();
-    for job in config.jobs {
-        let status = state.status(&job);
-        view.jobs.push(ScheduledJob {
-            last: match &status.last_started {
-                Some(at) => format_local_time(&at.to_string()),
-                None => "never".into(),
-            },
-            next: agent::describe_next_run(&job, &status, &now)
-                .unwrap_or_else(|error| error.to_string()),
-            error: status.last_error,
-            job,
+impl ScheduleView {
+    fn new(settings: Settings) -> Self {
+        let Settings { config, state, agent_running, agent_installed } = settings;
+        let now = jiff::Zoned::now();
+        let jobs = config.jobs.into_iter().map(|job| {
+            let status = state.status(&job);
+            ScheduledJob {
+                last: match &status.last_started {
+                    Some(at) => format_local_time(&at.to_string()),
+                    None => "never".into(),
+                },
+                next: agent::describe_next_run(&job, &status, &now)
+                    .unwrap_or_else(|error| error.to_string()),
+                error: status.last_error,
+                job,
+            }
         });
+        Self {
+            read_at: Instant::now(),
+            jobs: jobs.collect(),
+            agent_running,
+            agent_installed,
+            error: None,
+        }
     }
-    view
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
+
+        if self.access.as_ref().is_some_and(Access::is_lost) {
+            self.access = None;
+            self.schedule = None;
+            self.registration = None;
+            self.confirmation = None;
+            self.fail("the settings were locked again".into());
+        }
+        if self.access.is_none() {
+            egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+            egui::CentralPanel::default().show(ui, |ui| self.locked(ui, &ctx));
+            return;
+        }
 
         egui::Panel::top("connection").show(ui, |ui| self.connection_bar(ui, &ctx));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
@@ -521,6 +575,21 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Shown instead of everything else until an administrator agrees.
+    fn locked(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.3);
+            ui.heading("Backups are managed for this whole computer");
+            ui.add_space(8.0);
+            ui.label("Seeing or changing them needs an administrator of this computer.");
+            ui.label(egui::RichText::new(self.files.config.display().to_string()).weak());
+            ui.add_space(12.0);
+            if ui.add_enabled(self.busy.is_none(), egui::Button::new("Unlock…")).clicked() {
+                self.unlock(ctx);
+            }
+        });
+    }
+
     fn connection_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -567,7 +636,8 @@ impl App {
                     submitted: false,
                 });
             }
-            if ui.button("Save settings").on_hover_text("Writes the config file").clicked() {
+            let file = self.files.config.display().to_string();
+            if ui.button("Save settings").on_hover_text(file).clicked() {
                 self.save_settings();
             }
         });
@@ -610,7 +680,7 @@ impl App {
             ui.label("Folder or file");
             ui.add(
                 egui::TextEdit::singleline(&mut self.source)
-                    .hint_text("/home/me/documents")
+                    .hint_text(FOLDER_HINT)
                     .desired_width(340.0),
             );
             if ui.button("Browse…").clicked()
@@ -680,36 +750,29 @@ impl App {
         let mut agent_job = None;
 
         ui.add_space(6.0);
-        if let Some(path) = &self.off_limits {
-            ui.label(format!(
-                "This machine is also set up in {}, which needs an administrator: use \
-                 `sudo easybackup job` for the backups there. The ones below are your own.",
-                path.display()
-            ));
-        }
-        let files = self.files.clone();
-        let Some((view, files)) = self.schedule_view().zip(files) else {
-            ui.label("No config file location is available on this system.");
-            return;
+        let when = match Scope::for_config(&self.files.config) {
+            Scope::System => "Runs scheduled backups whenever this computer is on",
+            Scope::User => "Runs scheduled backups whenever you are logged in",
         };
+        let access = self.access.clone();
+        let Some((view, access)) = self.schedule_view().zip(access) else { return };
 
         ui.horizontal(|ui| {
-            ui.label("Background agent:");
+            ui.label("Scheduled backups:");
             if view.agent_running {
-                ui.label(egui::RichText::new("running").strong());
+                ui.label(egui::RichText::new("on").strong());
             } else {
-                ui.colored_label(ui.visuals().warn_fg_color, "not running — nothing is automatic");
+                ui.colored_label(ui.visuals().warn_fg_color, "off — nothing runs by itself");
             }
             if !view.agent_running
-                && ui
-                    .add_enabled(idle, egui::Button::new("Install and start"))
-                    .on_hover_text("Runs scheduled backups whenever you are logged in")
-                    .clicked()
+                && ui.add_enabled(idle, egui::Button::new("Turn on")).on_hover_text(when).clicked()
             {
-                agent_job = Some(Job::InstallAgent { files: files.clone() });
+                agent_job = Some(Job::InstallAgent(access.clone()));
             }
-            if view.agent_installed && ui.add_enabled(idle, egui::Button::new("Remove")).clicked() {
-                agent_job = Some(Job::RemoveAgent { files: files.clone() });
+            if view.agent_installed == Some(true)
+                && ui.add_enabled(idle, egui::Button::new("Turn off")).clicked()
+            {
+                agent_job = Some(Job::RemoveAgent(access.clone()));
             }
         });
         if let Some(error) = &view.error {
@@ -765,7 +828,7 @@ impl App {
         self.new_job_form(ui);
 
         if let Some(name) = run {
-            self.start(Job::RunScheduled { files, name }, Some(ctx));
+            self.start(Job::RunScheduled { access, name }, Some(ctx));
         }
         if let Some((name, paused)) = pause {
             self.edit_config(|config| {
@@ -796,7 +859,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.job_path)
-                        .hint_text("/home/me/documents")
+                        .hint_text(FOLDER_HINT)
                         .desired_width(340.0),
                 );
                 if ui.button("Browse…").clicked()
@@ -854,7 +917,8 @@ impl App {
         {
             let mut job = BackupJob::new(self.job_name.trim(), self.job_path.trim(), schedule);
             job.excludes = split_commas(&self.job_excludes);
-            if !job.path.exists() {
+            // Not being allowed to look is no reason to refuse.
+            if matches!(job.path.try_exists(), Ok(false)) {
                 self.fail(format!("{} does not exist", job.path.display()));
                 return;
             }

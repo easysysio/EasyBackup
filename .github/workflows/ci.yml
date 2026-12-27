@@ -20,18 +20,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # eframe needs the X11, Wayland and keyboard development headers to build.
-      - name: Install Linux GUI dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
-            libxkbcommon-dev libwayland-dev
-
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
 
+      # Here rather than once, as each system has code of its own.
+      - run: cargo clippy --workspace --all-targets
       - run: cargo test --workspace --all-targets
       - run: cargo test --workspace --doc
 
@@ -51,23 +46,11 @@ jobs:
       - shell: bash
         run: .github/scripts/agent-smoke-test.sh
 
-  lint:
-    name: format and clippy
+  format:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-
-      - name: Install Linux GUI dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
-            libxkbcommon-dev libwayland-dev
-
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-
+          components: rustfmt
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets

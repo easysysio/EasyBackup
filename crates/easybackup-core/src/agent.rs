@@ -5,7 +5,7 @@
 //! off at 02:00 catches up when it wakes, and edits to the config file take
 //! effect without a restart.
 //!
-//! It shares three files with the CLI and the desktop app, all beside the
+//! It shares three files with the commands and the window, all beside the
 //! config file: the state (what each job last did), a lock held while a job
 //! runs, and a lock held for as long as an agent is alive.
 

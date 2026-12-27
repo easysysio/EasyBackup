@@ -1,15 +1,18 @@
-//! `easybackup` — the command line client.
+//! `easybackup` — the client: commands everywhere and, on Windows and macOS, a
+//! window when it is started without one.
 
 mod format;
 mod jobs;
 mod register;
+#[cfg(any(windows, target_os = "macos"))]
+mod window;
 
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use easybackup_core::backup::{self, BackupOptions, Progress};
 use easybackup_core::chunker::ChunkConfig;
 use easybackup_core::client::Trust;
@@ -24,6 +27,11 @@ use easybackup_core::{Client, Snapshot};
 
 use crate::format::{StatusLine, dedup_ratio, percent, shorten, table};
 
+#[cfg(any(windows, target_os = "macos"))]
+const AFTER_HELP: &str = "Without a command, this opens the EasyBackup window.";
+#[cfg(not(any(windows, target_os = "macos")))]
+const AFTER_HELP: &str = "";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "easybackup",
@@ -32,14 +40,15 @@ use crate::format::{StatusLine, dedup_ratio, percent, shorten, table};
     long_about = "Backs up files to a central EasyBackup server and restores them anywhere.\n\
                   Settings are read from the config file (see `easybackup config path`); the \
                   flags below and the EASYBACKUP_SERVER, EASYBACKUP_TOKEN and EASYBACKUP_REPO \
-                  environment variables override it."
+                  environment variables override it.",
+    after_help = AFTER_HELP
 )]
 struct Cli {
     #[command(flatten)]
     global: GlobalArgs,
 
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Debug, Args)]
@@ -116,6 +125,10 @@ enum Command {
     Forget(SnapshotRef),
     /// Ask the server to delete chunks no snapshot references
     Gc,
+    /// Serve the window that listens on PORT, with this process's rights
+    #[cfg(any(windows, target_os = "macos"))]
+    #[command(hide = true)]
+    Helper { port: u16, secret: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -263,7 +276,7 @@ fn needs_administrator(cli: &Cli, error: &anyhow::Error) -> bool {
     }
     let system = ClientConfig::system_path();
     match &cli.command {
-        Command::Register(_) => cli.global.config.is_none(),
+        Some(Command::Register(_)) => cli.global.config.is_none(),
         _ => {
             config_path(cli).is_ok_and(|path| path == system)
                 && std::fs::File::open(&system).is_err_and(|error| denied(&error))
@@ -272,7 +285,8 @@ fn needs_administrator(cli: &Cli, error: &anyhow::Error) -> bool {
 }
 
 fn run(cli: &Cli) -> Result<()> {
-    match &cli.command {
+    let Some(command) = &cli.command else { return without_command(cli) };
+    match command {
         Command::Register(args) => register::register(cli, args),
         Command::Config { action } => config_command(cli, action),
         Command::Trust { fingerprint } => trust(cli, *fingerprint),
@@ -287,7 +301,20 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Verify(args) => verify(cli, &args.snapshot),
         Command::Forget(args) => forget(cli, &args.snapshot),
         Command::Gc => gc(cli),
+        #[cfg(any(windows, target_os = "macos"))]
+        Command::Helper { port, secret } => window::help(cli, *port, secret),
     }
+}
+
+/// Opens the window, where there is one.
+fn without_command(cli: &Cli) -> Result<()> {
+    #[cfg(any(windows, target_os = "macos"))]
+    if std::env::var_os("SSH_CONNECTION").is_none() {
+        return window::open(cli);
+    }
+    let _ = cli;
+    Cli::command().print_help()?;
+    std::process::exit(2);
 }
 
 // ---- settings -------------------------------------------------------------
