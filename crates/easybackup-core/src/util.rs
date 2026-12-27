@@ -79,6 +79,20 @@ pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
     })
 }
 
+/// A program to run behind the scenes. Without this, each one would open a
+/// console window for a moment when the client itself has none.
+pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Human-readable byte counts, e.g. `1.4 GiB`.
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];

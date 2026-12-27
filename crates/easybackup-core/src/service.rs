@@ -5,7 +5,6 @@
 //! the agent's own decision, so schedules work identically everywhere.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::config::ClientConfig;
 use crate::error::{Error, IoContext, Result};
@@ -219,7 +218,7 @@ fn xml_escape(text: &str) -> String {
 /// Runs a system tool, turning a failure into an error that quotes it.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), allow(dead_code))]
 fn run(program: &str, arguments: &[&str]) -> Result<String> {
-    let output = Command::new(program)
+    let output = crate::util::background_command(program)
         .args(arguments)
         .output()
         .map_err(|e| Error::io(format!("could not run {program}"), e))?;

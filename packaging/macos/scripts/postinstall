@@ -1,0 +1,15 @@
+#!/bin/sh
+# Puts the command on the PATH and restarts a running agent. Not part of the
+# package's files, as that could change who /usr/local/bin belongs to.
+set -e
+[ "${3:-/}" = "/" ] || exit 0
+
+mkdir -p /usr/local/bin
+ln -sfn /Applications/EasyBackup.app/Contents/MacOS/easybackup /usr/local/bin/easybackup
+
+# After an upgrade, have a running agent use the new version.
+label=io.easysys.easybackup.agent
+user="$(stat -f %u /dev/console)"
+for domain in system "gui/$user"; do
+    launchctl kickstart -k "$domain/$label" > /dev/null 2>&1 || true
+done

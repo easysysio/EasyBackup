@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+# After an upgrade, have a running agent use the new version.
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
+    systemctl try-restart easybackup-agent.service || true
+fi

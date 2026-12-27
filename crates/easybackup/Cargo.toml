@@ -1,0 +1,54 @@
+[package]
+name = "easybackup"
+description = "Client for the EasyBackup server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "easybackup"
+path = "src/main.rs"
+
+[dependencies]
+easybackup-core.workspace = true
+
+anyhow.workspace = true
+clap.workspace = true
+jiff.workspace = true
+rpassword = "8"
+serde_json.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+easybackup-gui.workspace = true
+
+# The Linux packages. The binary in them is linked statically, so one package
+# works on every distribution and depends on nothing.
+[package.metadata.deb]
+name = "easybackup"
+maintainer = "EasyBackup contributors"
+section = "admin"
+priority = "optional"
+depends = ""
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+Backs up files to a central EasyBackup server, on a schedule or by hand, and \
+restores them. Start with `sudo easybackup register https://<server>:8787`."""
+maintainer-scripts = "../../packaging/linux/deb"
+assets = [
+    ["target/release/easybackup", "usr/bin/", "755"],
+    ["../../README.md", "usr/share/doc/easybackup/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "easybackup"
+assets = [
+    { source = "target/release/easybackup", dest = "/usr/bin/easybackup", mode = "755" },
+    { source = "../../README.md", dest = "/usr/share/doc/easybackup/README.md", mode = "644", doc = true },
+    { source = "../../LICENSE", dest = "/usr/share/licenses/easybackup/LICENSE", mode = "644" },
+]
+auto-req = "disabled"
+post_install_script = "packaging/linux/rpm/post.sh"
+pre_uninstall_script = "packaging/linux/rpm/preun.sh"

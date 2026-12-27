@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # Installs the agent as a real service and waits for it to make a backup.
 # Meant for CI: it changes the machine it runs on.
+#
+# CLIENT is an installed client to test, with the machine-wide settings, instead
+# of the one in target/debug. KEEP_AGENT leaves the agent installed.
 set -euo pipefail
 
 bin="$PWD/target/debug"
 work="$(mktemp -d)"
 # Linux runners have no user session for systemd, so test the system service
 # there, which is what registering uses unless told otherwise.
-if [ "$(uname)" = "Linux" ]; then
+if [ -n "${CLIENT:-}" ]; then
+  client=(sudo "$CLIENT")
+  # GitHub's Windows machines run everything as an administrator already.
+  if [ "${RUNNER_OS:-}" = "Windows" ]; then client=("$CLIENT"); fi
+elif [ "$(uname)" = "Linux" ]; then
   client=(sudo "$bin/easybackup")
 else
   client=("$bin/easybackup" --config "$work/client/config.json")
@@ -24,7 +31,7 @@ server=$!
 cleanup() {
   "${client[@]}" agent status || true
   "${client[@]}" job list || true
-  "${client[@]}" agent uninstall || true
+  if [ -z "${KEEP_AGENT:-}" ]; then "${client[@]}" agent uninstall || true; fi
   kill "$server" || true
 }
 trap cleanup EXIT
@@ -36,7 +43,9 @@ for _ in $(seq 20); do
 done
 "${client[@]}" register https://127.0.0.1:18787 --user admin --password-stdin \
   --fingerprint "$fingerprint" --name ci <<< "$password"
-if [ "$(uname)" = "Linux" ]; then sudo test -s /etc/easybackup/config.json; fi
+if [ "$(uname)" = "Linux" ] || { [ "$(uname)" = "Darwin" ] && [ -n "${CLIENT:-}" ]; }; then
+  sudo test -s /etc/easybackup/config.json
+fi
 "${client[@]}" job add by-hand "$work/files" --schedule manual
 "${client[@]}" job run by-hand
 "${client[@]}" job add smoke "$work/files" --schedule hourly

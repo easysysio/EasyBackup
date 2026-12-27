@@ -32,15 +32,13 @@ end run"#;
 /// The values travel in the environment, so that PowerShell never parses them.
 #[cfg(windows)]
 fn command(program: &Path, port: u16, secret: &Path) -> Command {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
         Start-Process -Verb RunAs -WindowStyle Hidden \
         -FilePath $env:EASYBACKUP_HELPER -ArgumentList $env:EASYBACKUP_HELPER_ARGUMENTS";
 
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let powershell = Path::new(&root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-    let mut command = Command::new(powershell);
+    let mut command = easybackup_core::util::background_command(powershell);
     command
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .env("EASYBACKUP_HELPER", program)
@@ -48,7 +46,6 @@ fn command(program: &Path, port: u16, secret: &Path) -> Command {
         .env(
             "EASYBACKUP_HELPER_ARGUMENTS",
             format!("--system helper {port} \"{}\"", secret.display()),
-        )
-        .creation_flags(CREATE_NO_WINDOW);
+        );
     command
 }

@@ -30,9 +30,12 @@ pub fn run(config: Option<PathBuf>) -> Result<(), Error> {
         Some(path) => path,
         None => default_config()?,
     });
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("icon.png"))
+        .map_err(|e| Error::other(format!("the window icon is broken: {e}")))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("EasyBackup {}", easybackup_core::VERSION))
+            .with_icon(icon)
             .with_inner_size([980.0, 720.0])
             .with_min_inner_size([720.0, 520.0]),
         ..Default::default()

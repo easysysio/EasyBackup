@@ -306,7 +306,7 @@ fn require_administrator_for(_path: &Path) -> Result<()> {
 #[cfg(windows)]
 fn restrict_to_administrators(dir: &Path) -> Result<()> {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let output = std::process::Command::new(PathBuf::from(root).join("System32\\icacls.exe"))
+    let output = crate::util::background_command(PathBuf::from(root).join("System32\\icacls.exe"))
         .arg(dir)
         .args(["/inheritance:r", "/grant:r"])
         // Well-known SIDs, since the names are translated: SYSTEM, Administrators.

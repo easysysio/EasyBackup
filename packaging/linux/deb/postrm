@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+# `remove` keeps the registration and the list of folders; `purge` does not.
+if [ "$1" = "purge" ]; then
+    rm -rf /etc/easybackup
+fi

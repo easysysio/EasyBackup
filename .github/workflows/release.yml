@@ -7,9 +7,27 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # What the Mac installer says it needs.
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: version
+        run: |
+          version="$(packaging/version.sh)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "the tag is $GITHUB_REF_NAME, but Cargo.toml says $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -47,12 +65,12 @@ jobs:
         shell: bash
         run: >
           cargo build --release --locked --target ${{ matrix.target }}
-          -p easybackup-server -p easybackup-cli
+          -p easybackup-server -p easybackup
 
       - name: Package
         shell: bash
         run: |
-          name="easybackup-${GITHUB_REF_NAME:-dev}-${{ matrix.target }}"
+          name="easybackup-${{ needs.version.outputs.version }}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           suffix=""
           if [ "${{ runner.os }}" = "Windows" ]; then suffix=".exe"; fi
@@ -68,17 +86,30 @@ jobs:
             tar -czf "$name.tar.gz" "$name"
           fi
 
+      - if: contains(matrix.target, 'musl')
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - name: Linux packages
+        if: contains(matrix.target, 'musl')
+        run: |
+          cargo deb -p easybackup --no-build --no-strip --target ${{ matrix.target }} -o dist/
+          cargo generate-rpm -p crates/easybackup --target ${{ matrix.target }} -o dist/
+
       - uses: actions/upload-artifact@v4
         with:
           name: easybackup-${{ matrix.target }}
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.deb
+            dist/*.rpm
 
   # Machines GitHub has no runners for, but which still have files to back up.
   # Only the client, which includes the agent.
   clients:
     name: client ${{ matrix.target }}
+    needs: version
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -96,21 +127,148 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cross
-      - run: cross build --release --locked --target ${{ matrix.target }} -p easybackup-cli
+      - run: cross build --release --locked --target ${{ matrix.target }} -p easybackup
       - name: Package
         run: |
-          name="easybackup-client-${GITHUB_REF_NAME:-dev}-${{ matrix.target }}"
+          name="easybackup-${{ needs.version.outputs.version }}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp "target/${{ matrix.target }}/release/easybackup" README.md LICENSE "dist/$name/"
           tar -czf "dist/$name.tar.gz" -C dist "$name"
+      # Debian has one name for both kinds of 32-bit ARM, so its package holds
+      # the build that runs on every Raspberry Pi.
+      - if: matrix.target == 'arm-unknown-linux-musleabihf' || startsWith(matrix.target, 'i686')
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - if: matrix.target == 'arm-unknown-linux-musleabihf' || startsWith(matrix.target, 'i686')
+        run: cargo deb -p easybackup --no-build --no-strip --target ${{ matrix.target }} -o dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: easybackup-client-${{ matrix.target }}
-          path: dist/*.tar.gz
+          name: easybackup-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+
+  # Installs what was built, on real machines, before anybody else does.
+  linux:
+    name: test the Linux packages
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: easybackup-x86_64-unknown-linux-musl
+          path: dist
+      - name: Install, use and purge the deb
+        run: |
+          tar -xzf dist/*.tar.gz -C dist
+          mkdir -p target/debug
+          cp dist/easybackup-*/easybackup-server target/debug/
+          sudo apt-get install -y ./dist/*.deb
+          KEEP_AGENT=1 CLIENT=/usr/bin/easybackup .github/scripts/agent-smoke-test.sh
+          sudo apt-get install -y --reinstall ./dist/*.deb
+          systemctl is-active easybackup-agent
+          sudo apt-get purge -y easybackup
+          test ! -e /etc/systemd/system/easybackup-agent.service
+          test ! -e /etc/easybackup
+          test ! -e /usr/bin/easybackup
+      - name: Install and remove the rpm
+        run: |
+          docker run --rm -v "$PWD/dist:/dist" fedora:latest sh -ec '
+            dnf install -y /dist/*.rpm
+            easybackup --version
+            dnf remove -y easybackup
+            test ! -e /usr/bin/easybackup'
+
+  macos:
+    name: Mac installer
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: easybackup-*-apple-darwin
+          path: in
+          merge-multiple: true
+      - name: Build
+        run: |
+          for archive in in/*.tar.gz; do tar -xzf "$archive" -C in; done
+          packaging/macos/build.sh in/*-aarch64-apple-darwin/easybackup in/*-x86_64-apple-darwin/easybackup
+      - name: Install and use
+        run: |
+          mkdir -p target/debug
+          cp in/*-aarch64-apple-darwin/easybackup-server target/debug/
+          sudo installer -pkg dist/*.pkg -target /
+          test "$(stat -f %Su /Applications/EasyBackup.app/Contents/MacOS/easybackup)" = root
+          KEEP_AGENT=1 CLIENT=/usr/local/bin/easybackup .github/scripts/agent-smoke-test.sh
+          sudo installer -pkg dist/*.pkg -target /
+          sleep 3
+          sudo easybackup agent status | grep -E "running +yes"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-macos
+          path: dist/*.pkg
+
+  windows:
+    name: Windows installer
+    needs: [version, build]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: easybackup-*-pc-windows-msvc
+          path: in
+          merge-multiple: true
+      - name: Build
+        shell: pwsh
+        run: |
+          foreach ($pair in @("x64=x86_64", "arm64=aarch64", "x86=i686")) {
+            $name, $arch = $pair.Split("=")
+            Expand-Archive (Get-Item "in/*-$arch-pc-windows-msvc.zip") in
+            New-Item -ItemType Directory "bin/$name" | Out-Null
+            Copy-Item "in/*-$arch-pc-windows-msvc/easybackup.exe" "bin/$name/"
+          }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=${{ needs.version.outputs.version }}" "/DBinaries=$PWD\bin" packaging\windows\easybackup.iss
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Install
+        shell: pwsh
+        run: |
+          $setup = (Get-Item dist/*-setup.exe).FullName
+          $p = Start-Process $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait -PassThru
+          if ($p.ExitCode) { exit 1 }
+          $path = [Environment]::GetEnvironmentVariable("Path", "Machine")
+          if (-not $path.Contains("$env:ProgramFiles\EasyBackup")) { throw "not on the PATH" }
+          New-Item -ItemType Directory -Force target/debug | Out-Null
+          Copy-Item in/*-x86_64-pc-windows-msvc/easybackup-server.exe target/debug/
+      - name: Use
+        shell: bash
+        run: KEEP_AGENT=1 CLIENT="$PROGRAMFILES/EasyBackup/easybackup.exe" .github/scripts/agent-smoke-test.sh
+      - name: Upgrade and uninstall
+        shell: pwsh
+        run: |
+          $setup = (Get-Item dist/*-setup.exe).FullName
+          $p = Start-Process $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait -PassThru
+          if ($p.ExitCode) { exit 1 }
+          Start-Sleep 3
+          $status = & "$env:ProgramFiles\EasyBackup\easybackup.exe" agent status | Out-String
+          if ($status -notmatch "running +yes") { throw $status }
+          Start-Process "$env:ProgramFiles\EasyBackup\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
+          Start-Sleep 3
+          if (Test-Path "$env:ProgramFiles\EasyBackup\easybackup.exe") { throw "still there" }
+          schtasks /Query /TN "EasyBackup Agent" 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "the agent is still installed" }
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-windows
+          path: dist/*-setup.exe
 
   publish:
     name: attach to the release
-    needs: [build, clients]
+    needs: [build, clients, linux, macos, windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -125,3 +283,7 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg
+            dist/*.exe

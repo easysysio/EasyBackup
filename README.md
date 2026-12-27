@@ -31,7 +31,7 @@ costs no extra space.
 | --- | --- | --- |
 | `crates/easybackup-core` | — | Chunking, manifests, the HTTP protocol, and the backup/restore engines |
 | `crates/easybackup-server` | `easybackup-server` | The storage server and its web interface |
-| `crates/easybackup-cli` | `easybackup` | The client |
+| `crates/easybackup` | `easybackup` | The client |
 | `crates/easybackup-gui` | — | The client's window, on Windows and macOS |
 
 ```
@@ -92,13 +92,14 @@ docker compose -f deploy/docker-compose.yml up -d
 
 ### 2. Register a client
 
-Put the client where root can run it and nobody else can replace it:
+[Install the client](#installers) on the machine you want to back up. Without an
+installer, put it where root can run it and nobody else can replace it:
 
 ```bash
 sudo mkdir -p /usr/local/bin && sudo install -m 0755 target/release/easybackup /usr/local/bin/
 ```
 
-Then, on the machine you want to back up:
+Then:
 
 ```bash
 sudo easybackup register https://backup.lan:8787
@@ -391,6 +392,41 @@ for the endpoints, the manifest schema and what a third-party client has to do.
   encrypted filesystem underneath if that matters.
 - **Restores.** Manifest paths are validated before anything is written, so a
   hostile or corrupted manifest cannot escape the restore target.
+
+## Installers
+
+The client has an installer for each system. They put `easybackup` on the PATH,
+keep the settings and a running agent across upgrades, and make sure that only an
+administrator can change the program the agent runs as root.
+
+| System | File | Installs |
+| --- | --- | --- |
+| Windows 10 and later | `EasyBackup-<version>-windows-setup.exe` | Start menu entry and command; x64, arm64 and 32-bit in one |
+| macOS 11 and later | `EasyBackup-<version>-macos.pkg` | EasyBackup in Applications and the command; Apple silicon and Intel in one |
+| Debian, Ubuntu, Raspberry Pi OS | `easybackup_<version>-1_<arch>.deb` | The command; amd64, arm64, armhf, i386 |
+| Fedora, RHEL, openSUSE | `easybackup-<version>-1.<arch>.rpm` | The command; x86_64, aarch64 |
+
+```bash
+sudo apt install ./easybackup_0.1.0-1_amd64.deb
+```
+
+They are not signed with a certificate from Apple or Microsoft, so both systems
+warn about an unknown developer. On macOS, allow it under System Settings →
+Privacy & Security; on Windows, choose **More info**, then **Run anyway**.
+
+To remove the client, use the package manager or, on Windows, the list of
+installed apps. Settings are kept, except by `apt purge`. On macOS:
+
+```bash
+sudo easybackup --system agent uninstall
+sudo rm -rf /Applications/EasyBackup.app /usr/local/bin/easybackup
+sudo pkgutil --forget io.easysys.easybackup
+```
+
+The release workflow builds all of them, and installs and tries each on a real
+machine before anything is published. It runs when a tag such as `v0.1.0` is
+pushed, or by hand from the Actions page. To build them yourself, see the
+scripts in `packaging/`; `packaging/macos/build.sh` needs only a Mac and Rust.
 
 ## Platforms
 

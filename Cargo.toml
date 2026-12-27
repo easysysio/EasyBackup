@@ -3,7 +3,7 @@ resolver = "3"
 members = [
     "crates/easybackup-core",
     "crates/easybackup-server",
-    "crates/easybackup-cli",
+    "crates/easybackup",
     "crates/easybackup-gui",
 ]
 
