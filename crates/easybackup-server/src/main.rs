@@ -127,6 +127,9 @@ enum ClientAction {
         /// Repository it may use [default: the client's name]
         #[arg(long)]
         repo: Option<String>,
+        /// User who sees its backups, besides the administrators
+        #[arg(long)]
+        owner: Option<String>,
     },
     /// Revoke a client's token; its backups are kept
     Remove { name: String },
@@ -265,9 +268,9 @@ fn manage(args: &Args, command: &Command) -> Result<()> {
             }
         },
         Command::Client { action } => match action {
-            ClientAction::Add { name, repo } => {
+            ClientAction::Add { name, repo, owner } => {
                 let repo = repo.as_deref().unwrap_or(name);
-                let (client, token) = credentials.add_client(name, repo)?;
+                let (client, token) = credentials.add_client(name, repo, owner.as_deref())?;
                 // The token alone goes to standard output, so scripts can use it.
                 eprintln!(
                     "added {}, which may store backups in repository `{}`. Its token, shown \
@@ -281,8 +284,10 @@ fn manage(args: &Args, command: &Command) -> Result<()> {
                 println!("revoked {name}; its backups are still here");
             }
             ClientAction::List => {
-                for client in &credentials.current()?.clients {
-                    println!("{} (repository {})", client.name, client.repo);
+                let credentials = credentials.current()?;
+                for client in &credentials.clients {
+                    let owner = credentials.owner(&client.repo).unwrap_or("nobody");
+                    println!("{} (repository {}, owner {owner})", client.name, client.repo);
                 }
             }
         },

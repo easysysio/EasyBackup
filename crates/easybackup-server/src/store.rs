@@ -333,11 +333,19 @@ impl Store {
         Ok(names)
     }
 
+    /// Whether anything was ever stored in a repository.
+    pub fn has_repo(&self, repo: &str) -> Result<bool> {
+        let dir = self.repo_dir(repo)?;
+        dir.try_exists().map_err(io(format!("could not look for {}", dir.display())))
+    }
+
     pub fn repos(&self) -> Result<Vec<RepoInfo>> {
         let mut repos = Vec::new();
         for name in self.repo_names()? {
             let snapshots = self.list_snapshots(&name)?;
             repos.push(RepoInfo {
+                // Known to the credentials, not to the storage.
+                owner: None,
                 latest_snapshot: snapshots.first().map(|s| s.created_at.clone()),
                 snapshots: snapshots.len() as u64,
                 name,

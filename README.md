@@ -106,7 +106,7 @@ sudo easybackup register https://backup.lan:8787
 ```
 
 It shows the fingerprint of the server's certificate — compare it with the one
-the server printed — and asks for an administrator's name and password. The
+the server printed — and asks for your name and password on the server. The
 password is used once and not kept: the server hands out a token that is good
 for this machine's repository only, and the client saves it in
 `/etc/easybackup/config.json`, readable by root only. On Windows, use an
@@ -268,12 +268,19 @@ while another machine is mid-backup.
 
 | | Signs in with | Can do |
 | --- | --- | --- |
-| **Administrator** — a person | name and password, on the web page | Everything: browse, download, delete snapshots, collect garbage, manage users and clients |
-| **User** — a person | name and password, on the web page | Browse and download the backups of every machine, and change their own password |
+| **Administrator** — a person | name and password, on the web page | Everything, on every machine: browse, download, delete snapshots, collect garbage, manage users and clients |
+| **User** — a person | name and password, on the web page | Add machines, browse and download *their* backups, and revoke them. Other people's machines do not exist for them |
 | **Client** — a machine | its own token, kept in its config file | Back up to and restore from *one* repository. It cannot delete anything or see other repositories |
 
 So malware on a client can add backups, but cannot destroy the ones already
 there. Losing a machine means revoking one client; nothing else changes.
+
+A machine belongs to whoever registered it, and so do its backups, even after it
+is revoked. Nobody can register a machine under a name whose backups are not
+theirs. An administrator can hand a machine to somebody else with the **Owner**
+list under **Clients**; do that for machines from before there were owners, which
+only administrators see. When somebody's account is removed, their machines are
+back to being seen by administrators only.
 
 The first account is always an administrator, and the last one cannot be removed.
 Administrators add people under **Users** on the web page, and choose there
@@ -282,7 +289,7 @@ which is also the way back in if the administrator's password is lost:
 
 ```
 easybackup-server user add|password|remove|list      People (add --admin for administrators)
-easybackup-server client add|remove|list             Machines
+easybackup-server client add|remove|list             Machines (add --owner for whose it is)
 ```
 
 Pass these the same `--data` directory the server uses. They work while it is
@@ -307,9 +314,10 @@ The page has these tabs: **Overview** (storage totals and garbage collection),
 **Repositories**, **Snapshots** (browse a snapshot's contents, filter it,
 download individual files, forget a snapshot), **Clients** (add and revoke
 machines, and see when each was last heard from), and **Users** (add and remove
-people, reset passwords). Only administrators see the last two, and what deletes. Downloading a file asks the
-server to reassemble it from its chunks, so nothing needs to be installed on the
-machine you are sitting at.
+people, reset passwords). Only administrators see **Users**, the server's totals
+and what deletes snapshots; everybody else sees their own machines. Downloading a
+file asks the server to reassemble it from its chunks, so nothing needs to be
+installed on the machine you are sitting at.
 
 It is deliberately a viewer and a restorer, not a backup client: a web page
 cannot read the filesystem it would need to back up. Use the client for that,
@@ -487,8 +495,10 @@ anything you cannot afford to lose.
 
 **Access control**
 
-- **Users are not limited to a repository.** Only administrators can delete, but
-  everybody with an account can read every machine's files.
+- **A machine has one owner.** It cannot be shared between two people, short of
+  making both administrators, who see everything.
+- **Names are shared.** Machine names are unique on the server, so somebody who
+  picks one that is taken learns that it exists, and nothing else.
 - **Passwords are the only factor.** No two-factor or single sign-on.
 - **A client can still add.** It cannot delete, but a hacked one can fill the
   disk or store worthless snapshots beside the good ones.

@@ -20,7 +20,7 @@ pub struct RegisterArgs {
     #[arg(value_name = "SERVER")]
     address: Option<String>,
 
-    /// Administrator's user name on the server; asked for if left out
+    /// Your user name on the server; asked for if left out
     #[arg(long, short)]
     user: Option<String>,
 

@@ -5,6 +5,7 @@
 //! made with either one takes effect immediately, without a restart. Neither
 //! passwords nor tokens are in it, only their hashes.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -46,8 +47,8 @@ pub struct User {
     pub name: String,
     /// Argon2id, in the standard `$argon2id$...` form that includes the salt.
     pub password_hash: String,
-    /// Administrators delete, and manage accounts and clients. Others look
-    /// around and download. Accounts from before the distinction could do it all.
+    /// Administrators see and do everything. Others add machines, and see only
+    /// their own. Accounts from before the distinction could do it all.
     #[serde(default = "yes")]
     pub admin: bool,
     pub created_at: String,
@@ -72,6 +73,16 @@ pub struct ClientRecord {
 pub struct Credentials {
     pub users: Vec<User>,
     pub clients: Vec<ClientRecord>,
+    /// Whose each repository is, by user name. One that is not listed is for
+    /// administrators only. This outlives the clients: somebody who revokes a
+    /// machine keeps its backups.
+    pub owners: BTreeMap<String, String>,
+}
+
+/// Names that lead to the same directory on some system are one name: macOS
+/// and Windows ignore case, and Windows also ignores dots at the end.
+fn same_repo(a: &str, b: &str) -> bool {
+    a.trim_end_matches('.').eq_ignore_ascii_case(b.trim_end_matches('.'))
 }
 
 impl Credentials {
@@ -82,6 +93,22 @@ impl Credentials {
     /// Names are found whatever their case, so `Yariv` and `yariv` are one person.
     pub fn user(&self, name: &str) -> Option<&User> {
         self.users.iter().find(|user| user.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn owner(&self, repo: &str) -> Option<&str> {
+        self.owners.get(repo).map(String::as_str)
+    }
+
+    /// The repositories that belong to a user.
+    pub fn repos_of(&self, user: &str) -> Vec<String> {
+        let own = self.owners.iter().filter(|(_, owner)| *owner == user);
+        own.map(|(repo, _)| repo.clone()).collect()
+    }
+
+    /// Whether anybody has laid claim to a name for a repository.
+    fn is_claimed(&self, repo: &str) -> bool {
+        self.owners.keys().any(|known| same_repo(known, repo))
+            || self.clients.iter().any(|client| same_repo(&client.repo, repo))
     }
 }
 
@@ -234,6 +261,8 @@ impl CredentialStore {
                 return Err(CredentialError::NotFound(format!("user `{name}`")));
             }
             credentials.users.retain(|user| !user.name.eq_ignore_ascii_case(name));
+            // The next person with this name must not find these backups.
+            credentials.owners.retain(|_, owner| !owner.eq_ignore_ascii_case(name));
             if !credentials.users.iter().any(|user| user.admin) {
                 return Err(CredentialError::Invalid(format!(
                     "`{name}` is the only administrator; add another one first"
@@ -244,7 +273,44 @@ impl CredentialStore {
     }
 
     /// Adds a client and returns it with its token, which is not kept anywhere.
-    pub fn add_client(&self, name: &str, repo: &str) -> Result<(ClientRecord, String)> {
+    /// It may use any repository; a new one goes to `owner`.
+    pub fn add_client(
+        &self,
+        name: &str,
+        repo: &str,
+        owner: Option<&str>,
+    ) -> Result<(ClientRecord, String)> {
+        self.insert_client(name, repo, owner, |_| Ok(()))
+    }
+
+    /// Adds a client for somebody who is not an administrator. That only works
+    /// for a repository of their own or a new one: a client can read all of its
+    /// repository. `has_backups` says whether the server already stores the
+    /// repository, which may be from before there were owners.
+    pub fn add_own_client(
+        &self,
+        name: &str,
+        repo: &str,
+        user: &str,
+        has_backups: bool,
+    ) -> Result<(ClientRecord, String)> {
+        self.insert_client(name, repo, Some(user), |credentials| {
+            if credentials.owner(repo) != Some(user)
+                && (has_backups || credentials.is_claimed(repo))
+            {
+                return Err(CredentialError::Exists(format!("repository `{repo}`")));
+            }
+            Ok(())
+        })
+    }
+
+    fn insert_client(
+        &self,
+        name: &str,
+        repo: &str,
+        owner: Option<&str>,
+        allowed: impl FnOnce(&Credentials) -> Result<()>,
+    ) -> Result<(ClientRecord, String)> {
         validate_name("client name", name)?;
         validate_repo_name(repo).map_err(|e| CredentialError::Invalid(e.to_string()))?;
         let token =
@@ -259,10 +325,30 @@ impl CredentialStore {
             if credentials.clients.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
                 return Err(CredentialError::Exists(format!("client `{name}`")));
             }
+            allowed(credentials)?;
+            if let Some(owner) = owner {
+                let owner = existing_user(credentials, owner)?;
+                credentials.owners.entry(repo.to_string()).or_insert(owner);
+            }
             credentials.clients.push(record.clone());
             Ok(())
         })?;
         Ok((record, token))
+    }
+
+    /// Hands a repository over to somebody, or to nobody but administrators.
+    pub fn set_owner(&self, repo: &str, owner: Option<&str>) -> Result<()> {
+        validate_repo_name(repo).map_err(|e| CredentialError::Invalid(e.to_string()))?;
+        self.update(|credentials| {
+            match owner {
+                Some(owner) => {
+                    let owner = existing_user(credentials, owner)?;
+                    credentials.owners.insert(repo.to_string(), owner);
+                }
+                None => drop(credentials.owners.remove(repo)),
+            }
+            Ok(())
+        })
     }
 
     pub fn remove_client(&self, name: &str) -> Result<()> {
@@ -275,6 +361,13 @@ impl CredentialStore {
             Ok(())
         })
     }
+}
+
+/// The user's name as they spell it.
+fn existing_user(credentials: &Credentials, name: &str) -> Result<String> {
+    let user = credentials.user(name);
+    user.map(|user| user.name.clone())
+        .ok_or_else(|| CredentialError::NotFound(format!("user `{name}`")))
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> CredentialError {
@@ -408,7 +501,7 @@ mod tests {
         let command = CredentialStore::new(dir.path());
         assert!(server.current().unwrap().is_empty());
 
-        let (_, token) = command.add_client("laptop", "laptop").unwrap();
+        let (_, token) = command.add_client("laptop", "laptop", None).unwrap();
         assert_eq!(server.current().unwrap().clients[0].token_hash, hash_token(&token));
         assert!(!std::fs::read_to_string(server.path()).unwrap().contains(&token));
         command.remove_client("laptop").unwrap();
@@ -419,10 +512,10 @@ mod tests {
     fn unreadable_credentials_are_an_error_not_an_empty_list() {
         let dir = tempfile::tempdir().unwrap();
         let store = CredentialStore::new(dir.path());
-        store.add_client("laptop", "laptop").unwrap();
+        store.add_client("laptop", "laptop", None).unwrap();
         std::fs::write(store.path(), b"{ damaged").unwrap();
         assert!(store.current().is_err());
-        assert!(store.add_client("web1", "web1").is_err(), "must not overwrite it either");
+        assert!(store.add_client("web1", "web1", None).is_err(), "must not overwrite it either");
     }
 
     #[test]
@@ -430,8 +523,57 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = CredentialStore::new(dir.path());
         for bad in ["", "a b", "../x", "-x", ".x", "a/b", "a\nb"] {
-            assert!(store.add_client(bad, "repo").is_err(), "{bad:?} should be rejected");
+            assert!(store.add_client(bad, "repo", None).is_err(), "{bad:?} should be rejected");
         }
-        assert!(store.add_client("ok", "../repo").is_err());
+        assert!(store.add_client("ok", "../repo", None).is_err());
+    }
+
+    #[test]
+    fn nobody_can_claim_a_repository_that_is_not_theirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(dir.path());
+        for (name, admin) in [("admin", true), ("anna", false), ("bob", false)] {
+            store.add_user(name, "correct horse battery", admin).unwrap();
+        }
+        let add =
+            |name: &str, repo: &str, user: &str| store.add_own_client(name, repo, user, false);
+        add("laptop", "laptop", "anna").unwrap();
+        store.add_client("web1", "web1", None).unwrap();
+
+        // Neither by its name nor by one that is the same directory somewhere.
+        for repo in ["laptop", "LAPTOP", "laptop.", "web1", "Web1"] {
+            let refused = add("bobs", repo, "bob");
+            assert!(matches!(refused, Err(CredentialError::Exists(_))), "{repo}");
+        }
+        let stored = store.add_own_client("bobs", "older", "bob", true);
+        assert!(matches!(stored, Err(CredentialError::Exists(_))), "it has backups already");
+        assert_eq!(store.current().unwrap().repos_of("bob"), Vec::<String>::new());
+
+        // One's own can be used again, also after revoking the machine.
+        store.remove_client("laptop").unwrap();
+        assert!(add("bobs", "laptop", "bob").is_err(), "anna keeps the backups");
+        store.add_own_client("laptop", "laptop", "anna", true).unwrap();
+        // An administrator helping out does not take it away.
+        store.add_client("laptop2", "laptop", Some("admin")).unwrap();
+        assert_eq!(store.current().unwrap().owner("laptop"), Some("anna"));
+    }
+
+    #[test]
+    fn a_new_user_does_not_inherit_from_an_old_one_of_that_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(dir.path());
+        store.add_user("admin", "correct horse battery", true).unwrap();
+        store.add_user("anna", "correct horse battery", false).unwrap();
+        store.add_own_client("laptop", "laptop", "anna", false).unwrap();
+        store.remove_user("Anna").unwrap();
+        store.add_user("anna", "correct horse battery", false).unwrap();
+        assert!(store.current().unwrap().repos_of("anna").is_empty());
+        assert!(store.add_own_client("other", "laptop", "anna", false).is_err());
+
+        store.set_owner("laptop", Some("ANNA")).unwrap();
+        assert_eq!(store.current().unwrap().repos_of("anna"), ["laptop"]);
+        assert!(store.set_owner("laptop", Some("nobody")).is_err());
+        store.set_owner("laptop", None).unwrap();
+        assert_eq!(store.current().unwrap().owner("laptop"), None);
     }
 }

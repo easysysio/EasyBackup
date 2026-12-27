@@ -26,9 +26,12 @@ Browsers `POST /v1/session` with `{"username": "…", "password": "…"}` and ge
 carry an `X-EasyBackup` header with any value, which other web sites cannot add.
 `DELETE /v1/session` signs out. Too many failed attempts answer `429`.
 
-People are administrators or ordinary users, who may only `GET`, and not
-`/v1/clients` or `/v1/users`. Accounts are managed by administrators signed in
-with a password; a full-access token is refused there.
+People are administrators, who may use everything, or ordinary users, who may use
+the repositories they own: those of the clients they added. `/v1/repos`,
+`/v1/snapshots` and `/v1/clients` list only these, other people's repositories
+answer `403`, and adding a client to one answers `409`. Accounts and owners are
+managed by administrators signed in with a password; a full-access token is
+refused there.
 
 `GET /v1/whoami` tells a caller what it is: `{"kind": "client", "name": "laptop",
 "repo": "laptop", "admin": false}`; `kind` is `client`, `user`, `token` or
@@ -66,11 +69,12 @@ whatever name it carries, and refuse any other.
 | `POST` | `/v1/users` | `{"name": "…", "password": "…", "admin": false}` | `201` `UserInfo`; signed-in administrators |
 | `DELETE` | `/v1/users/{name}` | — | `204`; signed-in administrators |
 | `PUT` | `/v1/users/{name}/password` | `{"password": "…"}` | `204`; signed-in administrators, for others |
-| `GET` | `/v1/clients` | — | `ClientInfo[]`; administrators |
-| `POST` | `/v1/clients` | `{"name": "…", "repo": "…"}` | `201` with the token, shown only here; administrators |
-| `DELETE` | `/v1/clients/{name}` | — | `204`; administrators |
-| `POST` | `/v1/register` | `{"username": "…", "password": "…", "name": "…", "repo": "…"}` | the same as `POST /v1/clients`, on an administrator's password instead of a session |
-| `GET` | `/v1/stats` | — | `ServerStats`; not for client tokens |
+| `GET` | `/v1/clients` | — | `ClientInfo[]`; people |
+| `POST` | `/v1/clients` | `{"name": "…", "repo": "…"}` | `201` with the token, shown only here; people. The caller owns the repository if it is new |
+| `DELETE` | `/v1/clients/{name}` | — | `204`; people |
+| `PUT` | `/v1/repos/{repo}/owner` | `{"owner": "…"}`, or `null` | `204`; signed-in administrators |
+| `POST` | `/v1/register` | `{"username": "…", "password": "…", "name": "…", "repo": "…"}` | the same as `POST /v1/clients`, on a password instead of a session |
+| `GET` | `/v1/stats` | — | `ServerStats`; administrators |
 | `POST` | `/v1/repos/{repo}/chunks/missing` | `{"hashes": [...]}` | `{"missing": [...]}` |
 | `PUT` | `/v1/chunks/{hash}` | raw chunk bytes | `201` stored, `200` already present |
 | `GET` | `/v1/chunks/{hash}` | — | raw chunk bytes |

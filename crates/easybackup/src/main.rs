@@ -84,7 +84,7 @@ struct GlobalArgs {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Add this machine to a server, with an administrator's name and password
+    /// Add this machine to a server, with your name and password there
     Register(register::RegisterArgs),
     /// Inspect or change the stored settings
     Config {

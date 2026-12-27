@@ -687,7 +687,7 @@ fn status_of<T: std::fmt::Debug>(result: easybackup_core::Result<T>) -> u16 {
 #[test]
 fn a_client_can_back_up_and_restore_but_not_delete() {
     let server = TestServer::start();
-    let (_, token) = server.auth.credentials.add_client("laptop", "laptop").unwrap();
+    let (_, token) = server.auth.credentials.add_client("laptop", "laptop", None).unwrap();
     let client = server.client_with_token(Some(&token));
     let source = make_source();
     let target = tempfile::tempdir().unwrap();
@@ -720,7 +720,7 @@ fn a_client_sees_nothing_of_other_repositories() {
         .summary
         .id;
 
-    let (_, token) = server.auth.credentials.add_client("laptop", "laptop").unwrap();
+    let (_, token) = server.auth.credentials.add_client("laptop", "laptop", None).unwrap();
     let client = server.client_with_token(Some(&token));
     assert!(client.repos().unwrap().is_empty());
     assert!(client.snapshots(None).unwrap().is_empty());
@@ -835,7 +835,16 @@ fn the_administrator_adds_people_who_cannot_delete() {
 
     let user = sign_in("dana", FIRST);
     let snapshot = format!("/v1/repos/laptop/snapshots/{id}");
-    for path in ["/v1/stats", "/v1/repos", "/v1/snapshots", &snapshot] {
+    // The machine is not dana's until an administrator says so.
+    assert_eq!(send("GET", &snapshot, ("Cookie", &user), none.clone()).status(), 403);
+    let to_dana = serde_json::json!({ "owner": "dana" });
+    let owner = "/v1/repos/laptop/owner";
+    assert_eq!(send("PUT", owner, ("Cookie", &user), to_dana.clone()).status(), 403);
+    assert_eq!(send("PUT", owner, ("Authorization", &bearer), to_dana.clone()).status(), 403);
+    assert_eq!(send("PUT", owner, ("Cookie", &admin), to_dana.clone()).status(), 204);
+    let nowhere = send("PUT", "/v1/repos/nowhere/owner", ("Cookie", &admin), to_dana);
+    assert_eq!(nowhere.status(), 404);
+    for path in ["/v1/repos", "/v1/snapshots", "/v1/clients", &snapshot] {
         assert_eq!(send("GET", path, ("Cookie", &user), none.clone()).status(), 200, "{path}");
     }
     let mallory = serde_json::json!({ "name": "mallory", "password": FIRST, "admin": true });
@@ -843,8 +852,7 @@ fn the_administrator_adds_people_who_cannot_delete() {
     for (method, path, body) in [
         ("DELETE", snapshot.as_str(), &none),
         ("POST", "/v1/maintenance/gc", &none),
-        ("GET", "/v1/clients", &none),
-        ("POST", "/v1/clients", &serde_json::json!({ "name": "web1" })),
+        ("GET", "/v1/stats", &none),
         ("GET", "/v1/users", &none),
         ("POST", "/v1/users", &mallory),
         ("DELETE", "/v1/users/admin", &none),
@@ -916,7 +924,7 @@ fn a_server_in_use_is_not_there_for_the_taking() {
     const PASSWORD: &str = "correct horse battery";
     let with_token = TestServer::start();
     let with_client = TestServer::start_with_tokens(true, false, &[]);
-    with_client.auth.credentials.add_client("laptop", "laptop").unwrap();
+    with_client.auth.credentials.add_client("laptop", "laptop", None).unwrap();
     let damaged = TestServer::start_with_tokens(true, false, &[]);
     std::fs::create_dir_all(damaged.auth.credentials.dir()).unwrap();
     std::fs::write(damaged.auth.credentials.dir().join("credentials.json"), b"{").unwrap();
@@ -957,9 +965,7 @@ fn a_machine_registers_with_a_password_and_keeps_a_token() {
     assert!(nobody.to_string().contains("no accounts yet"), "{nobody}");
 
     server.auth.credentials.add_user("admin", PASSWORD, true).unwrap();
-    server.auth.credentials.add_user("dana", PASSWORD, false).unwrap();
     assert_eq!(status_of(attempt("admin", "not the password", "laptop")), 401);
-    assert_eq!(status_of(attempt("dana", PASSWORD, "laptop")), 403);
     assert_eq!(status_of(attempt("admin", PASSWORD, "not a name")), 400);
     assert!(server.auth.credentials.current().unwrap().clients.is_empty());
 
@@ -987,4 +993,104 @@ fn a_machine_registers_with_a_password_and_keeps_a_token() {
     assert_eq!(machine.whoami().unwrap().kind, IdentityKind::Client);
     let id = &machine.snapshots(Some("laptop")).unwrap()[0].id;
     assert_eq!(status_of(machine.delete_snapshot("laptop", id)), 403);
+}
+
+#[test]
+fn people_register_machines_and_see_only_their_own() {
+    const PASSWORD: &str = "correct horse battery";
+    let server = TestServer::start();
+    for (name, admin) in [("admin", true), ("anna", false), ("bob", false)] {
+        server.auth.credentials.add_user(name, PASSWORD, admin).unwrap();
+    }
+    let source = make_source();
+    // From before there were owners.
+    backup::backup(&server.client(), &options("old", source.path()), &mut |_| {}).unwrap();
+
+    let register = |username: &str, name: &str, repo: Option<&str>| {
+        server.client_with_token(None).register(&RegisterRequest {
+            username: username.into(),
+            password: PASSWORD.into(),
+            name: name.into(),
+            repo: repo.map(str::to_string),
+        })
+    };
+    let refused = |username: &str, name: &str, repo: Option<&str>| {
+        status_of(register(username, name, repo).map(|registered| registered.client))
+    };
+    let mut ids = BTreeMap::new();
+    for (person, machine) in [("anna", "annas"), ("bob", "bobs"), ("admin", "web1")] {
+        let registered = register(person, machine, None).unwrap();
+        assert_eq!(registered.client.owner.as_deref(), Some(person));
+        let client = server.client_with_token(Some(&registered.token));
+        let outcome = backup::backup(&client, &options(machine, source.path()), &mut |_| {});
+        ids.insert(machine, outcome.unwrap().summary.id);
+    }
+    // A machine of one's own must not be a way into somebody else's backups.
+    for repo in ["annas", "ANNAS", "web1", "old", "Old"] {
+        // Where case matters, `Old` is another repository, and free.
+        if repo == "Old" && !server._data.path().join("repos/Old").exists() {
+            continue;
+        }
+        assert_eq!(refused("bob", "sneaky", Some(repo)), 409, "{repo}");
+    }
+
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let sign_in = |name: &str| {
+        let body = serde_json::json!({ "username": name, "password": PASSWORD });
+        let url = format!("http://{}/v1/session", server.address);
+        let response = agent.post(url).send_json(body).unwrap();
+        let cookie = response.headers()["set-cookie"].to_str().unwrap();
+        cookie.split(';').next().unwrap().to_string()
+    };
+    let send = |method: &str, path: &str, cookie: &str| {
+        let request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("http://{}{path}", server.address))
+            .header("Cookie", cookie)
+            .header("X-EasyBackup", "web")
+            .body(())
+            .unwrap();
+        agent.run(request).unwrap()
+    };
+    let names = |path: &str, key: &str, cookie: &str| -> Vec<String> {
+        let list: serde_json::Value = send("GET", path, cookie).body_mut().read_json().unwrap();
+        let mut names: Vec<_> = list.as_array().unwrap().iter().map(|e| e[key].as_str()).collect();
+        names.sort();
+        names.into_iter().flatten().map(str::to_string).collect()
+    };
+
+    let (admin, anna, bob) = (sign_in("admin"), sign_in("anna"), sign_in("bob"));
+    for (cookie, machines, repos) in [
+        (&admin, vec!["annas", "bobs", "web1"], vec!["annas", "bobs", "old", "web1"]),
+        (&anna, vec!["annas"], vec!["annas"]),
+        (&bob, vec!["bobs"], vec!["bobs"]),
+    ] {
+        assert_eq!(names("/v1/clients", "name", cookie), machines);
+        assert_eq!(names("/v1/repos", "name", cookie), repos);
+        assert_eq!(names("/v1/snapshots", "repo", cookie), repos);
+    }
+
+    // Knowing the exact address does not help either.
+    let snapshot = format!("/v1/repos/annas/snapshots/{}", ids["annas"]);
+    let file = format!("{snapshot}/file?path=hello.txt");
+    for (method, path) in [
+        ("GET", "/v1/repos/annas/snapshots"),
+        ("GET", &snapshot),
+        ("GET", &file),
+        ("DELETE", &snapshot),
+        ("GET", "/v1/repos/ANNAS/snapshots"),
+    ] {
+        assert_eq!(send(method, path, &bob).status(), 403, "{method} {path}");
+    }
+    assert_eq!(send("DELETE", "/v1/clients/annas", &bob).status(), 404);
+    assert_eq!(send("GET", &snapshot, &anna).status(), 200);
+    assert_eq!(send("DELETE", &snapshot, &anna).status(), 403, "only administrators delete");
+
+    // Anna gets a new laptop: she revokes the old one, and keeps its backups.
+    assert_eq!(refused("anna", "annas", None), 409);
+    assert_eq!(send("DELETE", "/v1/clients/annas", &anna).status(), 204);
+    assert_eq!(refused("bob", "annas", None), 409, "her backups are still there");
+    assert_eq!(names("/v1/snapshots", "repo", &anna), ["annas"]);
+    assert!(register("anna", "annas", None).is_ok());
 }

@@ -3,8 +3,8 @@
 //! - **Machines** send a bearer token that belongs to one client and gives
 //!   access to one repository: enough to back up and restore, not to delete.
 //! - **People** sign in to the web interface with a name and password, and get
-//!   a session cookie. Administrators manage the server, its accounts and its
-//!   clients; everybody else can look around and download.
+//!   a session cookie. Administrators manage the server and see everything;
+//!   everybody else adds machines of their own, and sees only those.
 //! - **Full-access tokens** are given to the server at startup, for scripts.
 //!
 //! What each may do is decided from the [`Principal`] and nowhere else.
@@ -19,7 +19,9 @@ use axum::http::{HeaderMap, Method, header};
 use easybackup_core::protocol::{ClientInfo, Identity, IdentityKind};
 use jiff::Timestamp;
 
-use crate::credentials::{CredentialError, CredentialStore, User, hash_token, verify_password};
+use crate::credentials::{
+    CredentialError, CredentialStore, Credentials, User, hash_token, verify_password,
+};
 
 /// The session cookie's name.
 pub const SESSION_COOKIE: &str = "easybackup_session";
@@ -51,6 +53,8 @@ pub enum Principal {
     User {
         name: String,
         admin: bool,
+        /// The repositories that belong to them.
+        repos: Vec<String>,
     },
     Client {
         name: String,
@@ -59,6 +63,14 @@ pub enum Principal {
 }
 
 impl Principal {
+    pub fn user(user: &User, credentials: &Credentials) -> Self {
+        Principal::User {
+            name: user.name.clone(),
+            admin: user.admin,
+            repos: credentials.repos_of(&user.name),
+        }
+    }
+
     pub fn is_admin(&self) -> bool {
         match self {
             Principal::Anonymous | Principal::Token => true,
@@ -67,16 +79,21 @@ impl Principal {
         }
     }
 
-    /// The only repository this principal may see, or `None` for all of them.
-    pub fn repo(&self) -> Option<&str> {
+    /// The one repository a client belongs to.
+    fn repo(&self) -> Option<&str> {
         match self {
             Principal::Client { repo, .. } => Some(repo),
             _ => None,
         }
     }
 
+    /// Whether this principal may know about a repository and read it.
     pub fn may_use(&self, repo: &str) -> bool {
-        self.repo().is_none_or(|own| own == repo)
+        match self {
+            Principal::Client { repo: own, .. } => own == repo,
+            Principal::User { admin: false, repos, .. } => repos.iter().any(|own| own == repo),
+            Principal::User { admin: true, .. } | Principal::Anonymous | Principal::Token => true,
+        }
     }
 
     pub fn identity(&self) -> Identity {
@@ -256,7 +273,7 @@ impl Auth {
             return Err(Refusal::Unauthenticated);
         };
         session.used = now;
-        Ok(Principal::User { name: user.name.clone(), admin: user.admin })
+        Ok(Principal::user(user, &credentials))
     }
 
     /// Checks a name and password, and starts a session. Returns its token.
@@ -299,19 +316,16 @@ impl Auth {
     /// Starts a session for somebody whose password has just been checked.
     pub fn start_session(&self, user: User) -> Result<(String, Principal), SignInError> {
         let token = generate_token().map_err(|_| SignInError::Unavailable)?;
+        let credentials = self.credentials.current().map_err(|_| SignInError::Unavailable)?;
+        let principal = Principal::user(&user, &credentials);
         let now = Instant::now();
         let mut sessions = locked(&self.sessions);
         sessions.retain(|_, session| session.is_live(now));
         sessions.insert(
             hash_token(&token),
-            Session {
-                user: user.name.clone(),
-                password_hash: user.password_hash,
-                started: now,
-                used: now,
-            },
+            Session { user: user.name, password_hash: user.password_hash, started: now, used: now },
         );
-        Ok((token, Principal::User { name: user.name, admin: user.admin }))
+        Ok((token, principal))
     }
 
     pub fn sign_out(&self, headers: &HeaderMap) {
@@ -343,6 +357,7 @@ impl Auth {
             .map(|client| ClientInfo {
                 name: client.name.clone(),
                 repo: client.repo.clone(),
+                owner: credentials.owner(&client.repo).map(str::to_string),
                 created_at: client.created_at.clone(),
                 last_seen: last_seen
                     .times
@@ -445,7 +460,7 @@ mod tests {
     fn an_open_server_closes_as_soon_as_somebody_has_credentials() {
         let (_dir, auth) = auth(&[], true);
         assert_eq!(auth.authenticate(&Method::GET, &HeaderMap::new()), Ok(Principal::Anonymous));
-        auth.credentials.add_client("laptop", "laptop").unwrap();
+        auth.credentials.add_client("laptop", "laptop", None).unwrap();
         assert_eq!(
             auth.authenticate(&Method::GET, &HeaderMap::new()),
             Err(Refusal::Unauthenticated)
@@ -460,7 +475,7 @@ mod tests {
             assert_eq!(with_token(&auth, bad), Err(Refusal::Unauthenticated), "{bad}");
         }
 
-        let (_, token) = auth.credentials.add_client("web1", "servers").unwrap();
+        let (_, token) = auth.credentials.add_client("web1", "servers", None).unwrap();
         let client = with_token(&auth, &format!("Bearer {token}")).unwrap();
         assert!(!client.is_admin());
         assert!(client.may_use("servers") && !client.may_use("web1"));
@@ -473,7 +488,7 @@ mod tests {
     #[test]
     fn damaged_credentials_let_nobody_in() {
         let (dir, auth) = auth(&[], true);
-        let (_, token) = auth.credentials.add_client("web1", "web1").unwrap();
+        let (_, token) = auth.credentials.add_client("web1", "web1", None).unwrap();
         std::fs::write(dir.path().join("auth/credentials.json"), b"{").unwrap();
         assert!(!auth.is_open());
         assert_eq!(with_token(&auth, &format!("Bearer {token}")), Err(Refusal::Unavailable));
@@ -485,7 +500,7 @@ mod tests {
         auth.credentials.add_user("yariv", PASSWORD, true).unwrap();
         let home = "127.0.0.1".parse().unwrap();
         let (token, user) = auth.sign_in(home, "Yariv", PASSWORD.into()).await.unwrap();
-        assert_eq!(user, Principal::User { name: "yariv".into(), admin: true });
+        assert_eq!(user, Principal::User { name: "yariv".into(), admin: true, repos: Vec::new() });
 
         let cookie = format!("theme=dark; {SESSION_COOKIE}={token}");
         let bare = headers(&[("cookie", &cookie)]);

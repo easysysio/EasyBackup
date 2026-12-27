@@ -76,7 +76,7 @@
         <button class="tab" data-tab="overview" role="tab">Overview</button>
         <button class="tab" data-tab="repos" role="tab">Repositories</button>
         <button class="tab" data-tab="snapshots" role="tab">Snapshots</button>
-        <button class="tab" data-tab="clients" data-needs="admin" role="tab">Clients</button>
+        <button class="tab" data-tab="clients" role="tab">Clients</button>
         <button class="tab" data-tab="users" data-needs="accounts" role="tab">Users</button>
       </nav>
 
@@ -130,7 +130,9 @@
           <h2>Clients</h2>
           <p class="muted">
             Each machine has its own token, which can back up to and restore from one
-            repository. It cannot delete anything; only people signed in here can.
+            repository. It cannot delete anything; only administrators can.
+            <span data-needs="admin">A machine's owner sees it and its backups; other people do
+            not, except administrators.</span>
           </p>
           <div id="clients-table"></div>
         </div>
@@ -162,8 +164,8 @@
         <div class="card">
           <h2>Users</h2>
           <p class="muted">
-            Everybody here can browse and download the backups of every machine. Only
-            administrators can delete snapshots and manage users and clients.
+            Everybody here can add machines, and sees only their own. Administrators see every
+            machine, and only they can delete snapshots and manage users.
           </p>
           <div id="users-table"></div>
         </div>

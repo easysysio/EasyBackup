@@ -17,7 +17,8 @@ use easybackup_core::manifest::{EntryKind, PROTOCOL_VERSION, Snapshot, SnapshotS
 use easybackup_core::protocol::{
     ChangePasswordRequest, ClientInfo, ErrorBody, GcReport, Identity, MissingChunksRequest,
     MissingChunksResponse, NewClientRequest, NewClientResponse, NewUserRequest, RegisterRequest,
-    RepoInfo, ServerInfo, ServerStats, SetPasswordRequest, SignInRequest, UserInfo,
+    RepoInfo, ServerInfo, ServerStats, SetOwnerRequest, SetPasswordRequest, SignInRequest,
+    UserInfo,
 };
 
 use crate::auth::{Auth, Principal, Refusal, SESSION_COOKIE, SignInError};
@@ -63,6 +64,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/users", get(list_users).post(add_user))
         .route("/v1/users/{name}", axum::routing::delete(remove_user))
         .route("/v1/users/{name}/password", put(set_password))
+        .route("/v1/repos/{repo}/owner", put(set_owner))
         .layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES));
 
     let rest = Router::new()
@@ -109,7 +111,8 @@ pub fn router(state: AppState) -> Router {
     router.with_state(state)
 }
 
-/// Identifies the caller, and keeps clients inside their own repository.
+/// Identifies the caller, and keeps clients and people inside their own
+/// repositories.
 ///
 /// The repository check covers every route with a `{repo}` in it, so a new one
 /// cannot forget it. Handlers for administrators ask for an [`Admin`].
@@ -141,10 +144,7 @@ async fn authorize(
     {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
-            format!(
-                "{principal} may only use repository `{}`, not `{repo}`",
-                principal.repo().unwrap_or_default()
-            ),
+            format!("{principal} may not use repository `{repo}`"),
         ));
     }
     request.extensions_mut().insert(principal);
@@ -169,7 +169,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Admin {
             Some(principal) if principal.is_admin() => Ok(Admin(principal.clone())),
             Some(principal @ Principal::User { .. }) => Err(ApiError(
                 StatusCode::FORBIDDEN,
-                format!("{principal} may browse and download; only administrators may do this"),
+                format!("only administrators may do this, which {principal} is not"),
             )),
             Some(principal) => Err(ApiError(
                 StatusCode::FORBIDDEN,
@@ -180,6 +180,21 @@ impl<S: Send + Sync> FromRequestParts<S> for Admin {
             )),
             // The route was added outside the `authorize` layer.
             None => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())),
+        }
+    }
+}
+
+/// Extracted by handlers for people and scripts, not machines. What they may do
+/// it to is up to the handler.
+struct Person(Principal);
+
+impl<S: Send + Sync> FromRequestParts<S> for Person {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        match parts.extensions.get::<Principal>() {
+            Some(principal @ Principal::User { .. }) => Ok(Self(principal.clone())),
+            _ => Admin::from_request_parts(parts, state).await.map(|Admin(who)| Self(who)),
         }
     }
 }
@@ -441,21 +456,23 @@ fn session_cookie(value: &str, secure: bool) -> String {
 
 async fn list_clients(
     State(state): State<AppState>,
-    _: Admin,
+    Person(person): Person,
 ) -> Result<Json<Vec<ClientInfo>>, ApiError> {
-    Ok(Json(state.auth.clients()?))
+    let mut clients = state.auth.clients()?;
+    clients.retain(|client| person.may_use(&client.repo));
+    Ok(Json(clients))
 }
 
 async fn add_client(
     State(state): State<AppState>,
-    Admin(admin): Admin,
+    Person(person): Person,
     Json(request): Json<NewClientRequest>,
 ) -> Result<Response, ApiError> {
-    create_client(&state, &admin, request.name, request.repo).await
+    create_client(&state, &person, request.name, request.repo).await
 }
 
-/// Adds the machine an administrator is sitting at. Their password is used this
-/// once, and what stays on the machine is a token of its own.
+/// Adds the machine somebody is sitting at. Their password is used this once,
+/// and what stays on the machine is a token of its own.
 async fn register(
     State(state): State<AppState>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
@@ -466,28 +483,33 @@ async fn register(
         .check_password(address.ip(), &request.username, request.password)
         .await
         .map_err(|error| sign_in_error(error, address))?;
-    if !user.admin {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            format!("`{}` may not add machines; only administrators can", user.name),
-        ));
-    }
-    let admin = Principal::User { name: user.name, admin: true };
-    create_client(&state, &admin, request.name, request.repo).await
+    let person = Principal::user(&user, &*state.auth.credentials.current()?);
+    create_client(&state, &person, request.name, request.repo).await
 }
 
 async fn create_client(
     state: &AppState,
-    admin: &Principal,
+    person: &Principal,
     name: String,
     repo: Option<String>,
 ) -> Result<Response, ApiError> {
     let repo = repo.filter(|repo| !repo.is_empty()).unwrap_or(name.clone());
-    let auth = state.auth.clone();
-    let (client, token) = off_thread(move || auth.credentials.add_client(&name, &repo)).await??;
-    tracing::info!(client = %client.name, repo = %client.repo, "client added by {admin}");
+    let (auth, store, by) = (state.auth.clone(), state.store.clone(), person.clone());
+    let (client, token) = off_thread(move || match &by {
+        Principal::User { name: user, admin: false, .. } => {
+            let has_backups = store.has_repo(&repo)?;
+            Ok(auth.credentials.add_own_client(&name, &repo, user, has_backups)?)
+        }
+        Principal::User { name: user, .. } => {
+            Ok(auth.credentials.add_client(&name, &repo, Some(user))?)
+        }
+        _ => Ok::<_, ApiError>(auth.credentials.add_client(&name, &repo, None)?),
+    })
+    .await??;
+    tracing::info!(client = %client.name, repo = %client.repo, "client added by {person}");
     let client = ClientInfo {
         name: client.name,
+        owner: state.auth.credentials.current()?.owner(&client.repo).map(str::to_string),
         repo: client.repo,
         created_at: client.created_at,
         last_seen: None,
@@ -499,13 +521,40 @@ async fn create_client(
 
 async fn remove_client(
     State(state): State<AppState>,
-    Admin(admin): Admin,
+    Person(person): Person,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    let credentials = state.auth.credentials.current()?;
+    let known = credentials.clients.iter().find(|client| client.name == name);
+    if !known.is_some_and(|client| person.may_use(&client.repo)) {
+        // The same answer, whether it is somebody else's or nobody's.
+        return Err(CredentialError::NotFound(format!("client `{name}`")).into());
+    }
     let auth = state.auth.clone();
     let removed = name.clone();
     off_thread(move || auth.credentials.remove_client(&removed)).await??;
-    tracing::info!(client = %name, "client revoked by {admin}");
+    tracing::info!(client = %name, "client revoked by {person}");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Decides who sees a repository besides the administrators.
+async fn set_owner(
+    State(state): State<AppState>,
+    AccountAdmin(admin): AccountAdmin,
+    Path(repo): Path<String>,
+    Json(request): Json<SetOwnerRequest>,
+) -> Result<StatusCode, ApiError> {
+    let (auth, store, name) = (state.auth.clone(), state.store.clone(), repo.clone());
+    let owner = request.owner.clone();
+    off_thread(move || {
+        let used = auth.credentials.current()?.clients.iter().any(|client| client.repo == name);
+        if !used && !store.has_repo(&name)? {
+            return Err(StoreError::NotFound(format!("repository `{name}`")).into());
+        }
+        Ok::<_, ApiError>(auth.credentials.set_owner(&name, owner.as_deref())?)
+    })
+    .await??;
+    tracing::info!(repo, owner = request.owner.as_deref().unwrap_or("-"), "owner set by {admin}");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -513,8 +562,12 @@ async fn list_repos(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<RepoInfo>>, ApiError> {
+    let credentials = state.auth.credentials.current()?;
     let mut repos = blocking(state, |store| store.repos()).await?;
     repos.retain(|repo| principal.may_use(&repo.name));
+    for repo in &mut repos {
+        repo.owner = credentials.owner(&repo.name).map(str::to_string);
+    }
     Ok(Json(repos))
 }
 
@@ -523,7 +576,7 @@ async fn stats(
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<ServerStats>, ApiError> {
     // Totals cover every repository.
-    if principal.repo().is_some() {
+    if !principal.is_admin() {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             format!("{principal} may not see the server's totals"),

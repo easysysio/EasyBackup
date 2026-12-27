@@ -161,6 +161,9 @@ function showSignIn(message) {
   state.manifest = null;
   byId("who").textContent = "";
   byId("snapshot-detail").hidden = true;
+  for (const id of ["stats", "repos-table", "snapshots-table", "entries-table", "clients-table", "users-table", "repo-filter"]) {
+    byId(id).replaceChildren();
+  }
   if (byId("token-dialog").open) closeTokenDialog();
   if (byId("password-dialog").open) closePasswordDialog();
   byId("user-form").reset();
@@ -277,13 +280,21 @@ for (const tab of document.querySelectorAll(".tab")) {
 
 // ---- rendering ------------------------------------------------------------
 
+// `stats` covers the whole server, so only administrators get it.
 function renderStats(stats) {
-  const cards = [
-    ["Repositories", String(stats.repos)],
-    ["Snapshots", String(stats.snapshots)],
-    ["Chunks stored", stats.objects.toLocaleString()],
-    ["Space used", formatBytes(stats.object_bytes)],
-  ];
+  const latest = state.repos.map((repo) => repo.latest_snapshot || "").sort().pop();
+  const cards = stats
+    ? [
+        ["Repositories", String(stats.repos)],
+        ["Snapshots", String(stats.snapshots)],
+        ["Chunks stored", stats.objects.toLocaleString()],
+        ["Space used", formatBytes(stats.object_bytes)],
+      ]
+    : [
+        ["Your machines", String(state.clients.length)],
+        ["Snapshots", String(state.repos.reduce((sum, repo) => sum + repo.snapshots, 0))],
+        ["Latest backup", latest ? formatTime(latest) : "never"],
+      ];
   byId("stats").replaceChildren(
     ...cards.map(([label, value]) =>
       el("div", { class: "stat" }, [
@@ -308,10 +319,39 @@ function table(headers, rows) {
   ]);
 }
 
+// Who sees a repository besides the administrators, who can change it here.
+function ownerCell(repo, owner) {
+  if (!state.who.admin) return null;
+  if (!managesUsers()) return el("td", { text: owner || "-" });
+  const select = el("select", { "aria-label": `Owner of ${repo}` }, [
+    el("option", { value: "", text: "Administrators only" }),
+    ...state.users.map((user) => el("option", { value: user.name, text: user.name })),
+  ]);
+  select.value = owner || "";
+  select.addEventListener("change", async () => {
+    try {
+      await api(`/v1/repos/${encodeURIComponent(repo)}/owner`, {
+        method: "PUT",
+        body: JSON.stringify({ owner: select.value || null }),
+      });
+      toast(select.value ? `${repo} belongs to ${select.value} now` : `Only administrators see ${repo} now`);
+    } catch (error) {
+      toast(error.message, true);
+    }
+    await loadEverything().catch((error) => toast(error.message, true));
+  });
+  return el("td", {}, [select]);
+}
+
+function withOwner(headers) {
+  return state.who.admin ? headers.toSpliced(1, 0, "Owner") : headers;
+}
+
 function renderRepos() {
   const rows = state.repos.map((repo) =>
     el("tr", {}, [
       el("td", { text: repo.name }),
+      ownerCell(repo.name, repo.owner),
       el("td", { class: "numeric", text: String(repo.snapshots) }),
       el("td", { text: formatTime(repo.latest_snapshot) }),
       el("td", {}, [
@@ -327,7 +367,7 @@ function renderRepos() {
       ]),
     ]),
   );
-  byId("repos-table").replaceChildren(table(["Repository", "Snapshots", "Latest", ""], rows));
+  byId("repos-table").replaceChildren(table(withOwner(["Repository", "Snapshots", "Latest", ""]), rows));
 }
 
 function renderRepoFilter() {
@@ -466,9 +506,9 @@ function renderEntries() {
 
 async function loadEverything() {
   const [stats, repos, clients, users] = await Promise.all([
-    apiJson("/v1/stats"),
+    state.who.admin ? apiJson("/v1/stats") : null,
     apiJson("/v1/repos"),
-    state.who.admin ? apiJson("/v1/clients") : [],
+    apiJson("/v1/clients"),
     managesUsers() ? apiJson("/v1/users") : [],
   ]);
   state.repos = repos;
@@ -534,6 +574,7 @@ function renderClients() {
     const repo = state.repos.find((candidate) => candidate.name === client.repo);
     return el("tr", {}, [
       el("td", { text: client.name }),
+      ownerCell(client.repo, client.owner),
       el("td", { text: client.repo }),
       el("td", { text: client.last_seen ? formatTime(client.last_seen) : "never" }),
       el("td", { text: repo ? formatTime(repo.latest_snapshot) : "never" }),
@@ -543,7 +584,7 @@ function renderClients() {
     ]);
   });
   byId("clients-table").replaceChildren(
-    table(["Name", "Repository", "Last seen", "Last backup", ""], rows),
+    table(withOwner(["Name", "Repository", "Last seen", "Last backup", ""]), rows),
   );
 }
 
@@ -652,11 +693,6 @@ function renderUsers() {
   byId("users-table").replaceChildren(table(["Name", "Role", "Added", ""], rows));
 }
 
-async function reloadUsers() {
-  state.users = await apiJson("/v1/users");
-  renderUsers();
-}
-
 byId("user-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.target;
@@ -671,7 +707,8 @@ byId("user-form").addEventListener("submit", async (event) => {
     });
     form.reset();
     toast(`Added ${user.name}`);
-    await reloadUsers();
+    // Also offered as an owner now.
+    await loadEverything();
   } catch (error) {
     toast(error.message, true);
   }
@@ -680,13 +717,14 @@ byId("user-form").addEventListener("submit", async (event) => {
 async function removeUser(user) {
   const confirmed = await confirmAction(
     `Remove ${user.name}?`,
-    "They are signed out and can no longer sign in. Backups and clients are not affected.",
+    "They are signed out and can no longer sign in. Their machines keep backing up until you " +
+      "revoke them, and only administrators see those from now on.",
   );
   if (!confirmed) return;
   try {
     await api(`/v1/users/${encodeURIComponent(user.name)}`, { method: "DELETE" });
     toast(`Removed ${user.name}`);
-    await reloadUsers();
+    await loadEverything();
   } catch (error) {
     toast(error.message, true);
   }

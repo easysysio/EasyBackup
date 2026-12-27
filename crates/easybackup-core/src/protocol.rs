@@ -6,7 +6,7 @@
 //! POST   /v1/session                       sign in with a password, get a cookie
 //! DELETE /v1/session                       sign out
 //! POST   /v1/setup                         create the first account, on a new server
-//! POST   /v1/register                      add a client with an administrator's password
+//! POST   /v1/register                      add a client with a name and password
 //! GET    /v1/repos                         repositories known to the server
 //! POST   /v1/repos/{repo}/chunks/missing   which of these chunks must be uploaded
 //! PUT    /v1/chunks/{hash}                 upload one chunk (body = raw bytes)
@@ -16,17 +16,21 @@
 //! GET    /v1/repos/{repo}/snapshots        list snapshots in one repository
 //! GET    /v1/repos/{repo}/snapshots/{id}   fetch a full manifest
 //! DELETE /v1/repos/{repo}/snapshots/{id}   forget a snapshot (administrators)
-//! GET    /v1/stats                         storage totals (not for clients)
+//! GET    /v1/stats                         storage totals (administrators)
 //! POST   /v1/maintenance/gc                delete unused chunks (administrators)
 //! POST   /v1/session/password              change your own password
 //! GET    /v1/users                         list accounts (signed-in administrators)
 //! POST   /v1/users                         add an account (signed-in administrators)
 //! DELETE /v1/users/{name}                  remove an account (signed-in administrators)
 //! PUT    /v1/users/{name}/password         reset a password (signed-in administrators)
-//! GET    /v1/clients                       list clients (administrators)
-//! POST   /v1/clients                       add a client (administrators)
-//! DELETE /v1/clients/{name}                revoke a client (administrators)
+//! GET    /v1/clients                       list clients (people)
+//! POST   /v1/clients                       add a client (people)
+//! DELETE /v1/clients/{name}                revoke a client (people)
+//! PUT    /v1/repos/{repo}/owner            hand a repository over (signed-in administrators)
 //! ```
+//!
+//! Administrators see every repository, clients the one they belong to, and
+//! other people the ones they own.
 
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +121,9 @@ pub struct ChangePasswordRequest {
 pub struct ClientInfo {
     pub name: String,
     pub repo: String,
+    /// The person whose repository it is; absent if only administrators see it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<String>,
@@ -130,8 +137,8 @@ pub struct NewClientRequest {
     pub repo: Option<String>,
 }
 
-/// Adds the calling machine as a client, on the word of an administrator who
-/// types their name and password on it.
+/// Adds the calling machine as a client, for the person who types their name
+/// and password on it.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RegisterRequest {
     pub username: String,
@@ -141,6 +148,13 @@ pub struct RegisterRequest {
     /// Defaults to the client's name.
     #[serde(default)]
     pub repo: Option<String>,
+}
+
+/// Says whose repository it is from now on; nobody's, if left out.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetOwnerRequest {
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 /// The only time a client's token is ever shown.
@@ -156,6 +170,9 @@ pub struct NewClientResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoInfo {
     pub name: String,
+    /// The person who sees it besides the administrators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub snapshots: u64,
     /// RFC 3339 timestamp of the most recent snapshot, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]

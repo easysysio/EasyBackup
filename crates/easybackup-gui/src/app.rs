@@ -1224,7 +1224,7 @@ impl App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(format!("Sign in to {server} as an administrator."));
+                ui.label(format!("Sign in to {server} with your name and password there."));
                 ui.add_space(6.0);
                 egui::Grid::new("registration").num_columns(2).spacing([12.0, 6.0]).show(
                     ui,

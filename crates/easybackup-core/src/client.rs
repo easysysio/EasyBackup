@@ -103,7 +103,7 @@ impl Client {
         self.get_json("/v1/whoami")
     }
 
-    /// Adds this machine to the server, using an administrator's password, and
+    /// Adds this machine to the server, for somebody with an account there, and
     /// returns the token it gets.
     pub fn register(&self, request: &RegisterRequest) -> Result<NewClientResponse> {
         // Also makes sure that this is an EasyBackup server at all before a
@@ -129,7 +129,7 @@ impl Client {
                 message: format!(
                     "{message}. Choose another name or, if this is the same machine, first \
                      revoke the old one under Clients on the server's web page; its backups \
-                     are kept"
+                     are kept. If you do not see it there, ask an administrator"
                 ),
             },
             other => other,
