@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+# There is no postrm on purpose: not even `purge` may delete the backups in
+# /var/lib/easybackup.
+if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now easybackup-server.service || true
+    echo "The backups in /var/lib/easybackup are kept."
+fi

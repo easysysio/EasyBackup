@@ -8,9 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] — 2026-12-27
+
+### Added
+
+- Packages for the server, `easybackup-server`, as `.deb` and `.rpm` for x86_64 and arm64.
+- Installing the server package starts it as a service, under an account of its own.
+
 ### Changed
 
+- The service keeps its data directory, `/var/lib/easybackup`, readable by itself and root only.
 - The README covers installing and using EasyBackup, and no longer how to build it.
+
+### Fixed
+
+- Installing the client no longer prints `Unit easybackup-agent.service not found`.
 
 ## [0.1.1] — 2026-12-27
 
@@ -53,6 +65,7 @@ The first release.
 - A web page for browsing backups, downloading files, and managing users and machines.
 - Installers for 64-bit Windows, macOS (Apple silicon and Intel) and Linux (`.deb` and `.rpm`, x86_64 and arm64).
 
-[Unreleased]: https://github.com/easysysio/EasyBackup/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/easysysio/EasyBackup/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/easysysio/EasyBackup/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/easysysio/EasyBackup/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/easysysio/EasyBackup/releases/tag/v0.1.0

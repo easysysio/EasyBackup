@@ -45,12 +45,10 @@ costs no extra space.
 
 ## Install
 
-### The client
+Install the server on one machine, which will hold the backups, and the client on
+each machine to back up. Both come from the same repository.
 
-Packages and installers are published, signed, at
-[repo.easysys.io/easybackup](https://repo.easysys.io/easybackup/stable/). Your
-package manager picks the right processor, and brings later versions along with
-the system's other updates.
+### 1. Add the repository
 
 **Debian / Ubuntu / 64-bit Raspberry Pi OS**
 
@@ -59,7 +57,7 @@ curl -fsSL https://repo.easysys.io/easybackup/stable/debian/key.gpg \
   | sudo gpg --dearmor -o /usr/share/keyrings/easysys.gpg
 echo "deb [signed-by=/usr/share/keyrings/easysys.gpg] https://repo.easysys.io/easybackup/stable/debian ./" \
   | sudo tee /etc/apt/sources.list.d/easybackup.list
-sudo apt update && sudo apt install easybackup
+sudo apt update
 ```
 
 **RHEL / Fedora**
@@ -73,31 +71,42 @@ enabled=1
 gpgcheck=1
 gpgkey=https://repo.easysys.io/easybackup/stable/redhat/key.gpg
 EOF
-sudo dnf install easybackup
 ```
 
 **openSUSE / SLES**
 
 ```bash
 sudo zypper addrepo -fg https://repo.easysys.io/easybackup/stable/redhat easybackup
-sudo zypper install easybackup
 ```
 
-**macOS and Windows**
+Later versions then arrive with the system's other updates.
 
-Download the newest installer for
+### 2. Install
+
+| | Server | Client |
+| --- | --- | --- |
+| Debian, Ubuntu, Raspberry Pi OS | `sudo apt install easybackup-server` | `sudo apt install easybackup` |
+| RHEL, Fedora | `sudo dnf install easybackup-server` | `sudo dnf install easybackup` |
+| openSUSE, SLES | `sudo zypper install easybackup-server` | `sudo zypper install easybackup` |
+
+The server starts right away, and again with the machine. Go on with
+[creating the administrator account](#1-set-up-the-server).
+
+### macOS and Windows
+
+Download the newest client for
 [macOS](https://repo.easysys.io/easybackup/stable/macos/) or
 [Windows](https://repo.easysys.io/easybackup/stable/windows/) and open it. To
 upgrade, install the newer one over it. `SHA256SUMS` beside it lists its
 checksum, signed with the key in `key.gpg`.
 
-The same files are on the
-[releases page](https://github.com/easysysio/EasyBackup/releases). Then
-[register the machine](#2-register-a-client).
+The server runs there too, but has no installer: take `easybackup-server` out of
+the archive on the [releases page](https://github.com/easysysio/EasyBackup/releases)
+and start it with `--data <directory>`.
 
-#### What gets installed
+### What gets installed
 
-The installers put `easybackup` on the PATH, keep the settings and a running
+The client's packages and installers put `easybackup` on the PATH, keep the settings and a running
 agent across upgrades, and make sure that only an administrator can change the
 program the agent runs as root.
 
@@ -122,62 +131,52 @@ sudo rm -rf /Applications/EasyBackup.app /usr/local/bin/easybackup
 sudo pkgutil --forget io.easysys.easybackup
 ```
 
-### The server
-
-The server is not in the package repository yet. On the machine that will hold the
-backups, download the archive for its system from the
-[releases page](https://github.com/easysysio/EasyBackup/releases), unpack it, and
-put `easybackup-server` on the PATH. On Linux and macOS:
-
-```bash
-tar -xzf easybackup-*.tar.gz
-sudo mkdir -p /usr/local/bin && sudo install -m 0755 easybackup-*/easybackup-server /usr/local/bin/
-```
-
-To have it start with a Linux machine, follow the steps at the top of
-[deploy/easybackup-server.service](deploy/easybackup-server.service).
+The server's packages install `easybackup-server` and a service of that name, which
+runs under its own account, `easybackup`, and keeps everything in
+`/var/lib/easybackup`. That directory stays when the package is removed or purged:
+it holds the backups, so deleting it is up to you.
 
 ## Quick start
 
-[Install](#install) the server on one machine, and the client on each machine you
-want to back up.
+### 1. Set up the server
 
-### 1. Start the server
-
-```bash
-sudo easybackup-server --data /var/lib/easybackup
-```
-
-Then open `https://localhost:8787`, or the server's own address from another
-computer. The first time, the page asks you to create the administrator account,
-`admin`, and choose its password; add everybody else afterwards under **Users**.
+[Install](#install) it, then open `https://<its address>:8787`. The first time, the
+page asks you to create the administrator account, `admin`, and choose its
+password; add everybody else afterwards under **Users**. The browser warns about
+the certificate, because the server made its own.
 
 Do this right away: until the account exists, anybody who can reach the server
-can create it. To have it in place before the server starts, create it on the
-command line instead:
+can create it.
 
-```bash
-sudo easybackup-server --data /var/lib/easybackup user add admin
-```
-
-It listens on `0.0.0.0:8787` by default, and serves its web interface there.
-The first start generates a certificate and prints its **fingerprint**, which is
-what clients use to recognise this server. To see it again:
+Clients recognise the server by the **fingerprint** of its certificate:
 
 ```bash
 sudo easybackup-server --data /var/lib/easybackup --fingerprint
 ```
 
-If you have a certificate from a public authority, pass `--tls-cert` and
-`--tls-key` (PEM) instead and clients need no fingerprint; restart the server
-after renewing it. Behind a reverse proxy that adds TLS, use `--no-tls`.
+To change a setting, run `sudo systemctl edit easybackup-server` and add it as a
+variable; `easybackup-server --help` lists them. This has it listen on another
+port, and use a certificate from a public authority, in which case clients need no
+fingerprint:
 
-To run it without any sign-in — only sensible on a trusted network — pass
-`--allow-anonymous`; to serve the API without the web interface, pass `--no-web`.
+```ini
+[Service]
+Environment=EASYBACKUP_LISTEN=0.0.0.0:9000
+Environment=EASYBACKUP_TLS_CERT=/etc/easybackup-tls/cert.pem
+Environment=EASYBACKUP_TLS_KEY=/etc/easybackup-tls/key.pem
+```
+
+Then run `sudo systemctl restart easybackup-server`, also after renewing the
+certificate. The `easybackup` account has to be able to read both files.
+
+Behind a reverse proxy that adds TLS, start the server with `--no-tls`; to run it
+without any sign-in — only sensible on a trusted network — with
+`--allow-anonymous`; and to serve the API without the web interface, with
+`--no-web`.
 
 ### 2. Register a client
 
-On the machine you want to back up:
+On the machine you want to back up, with the client [installed](#install):
 
 ```bash
 sudo easybackup register https://backup.lan:8787

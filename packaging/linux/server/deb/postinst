@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+# The second argument is the version that was installed before, if any.
+if [ "$1" = "configure" ]; then
+    if [ -z "$2" ]; then
+        /usr/lib/easybackup-server/post-install first
+    else
+        /usr/lib/easybackup-server/post-install upgrade
+    fi
+fi

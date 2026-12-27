@@ -95,8 +95,10 @@ jobs:
       - name: Linux packages
         if: contains(matrix.target, 'musl')
         run: |
-          cargo deb -p easybackup --no-build --no-strip --target ${{ matrix.target }} -o dist/
-          cargo generate-rpm -p crates/easybackup --target ${{ matrix.target }} -o dist/
+          for package in easybackup easybackup-server; do
+            cargo deb -p $package --no-build --no-strip --target ${{ matrix.target }} -o dist/
+            cargo generate-rpm -p crates/$package --target ${{ matrix.target }} -o dist/
+          done
 
       - uses: actions/upload-artifact@v4
         with:
@@ -124,26 +126,56 @@ jobs:
         with:
           name: easybackup-${{ matrix.arch }}-unknown-linux-musl
           path: dist
-      - name: Install, use and purge the deb
+      - name: Install, use and purge the client's deb
         run: |
           tar -xzf dist/*.tar.gz -C dist
           mkdir -p target/debug
           cp dist/easybackup-*/easybackup-server target/debug/
-          sudo apt-get install -y ./dist/*.deb
+          sudo apt-get install -y ./dist/easybackup_*.deb > install.log 2>&1 || { cat install.log; exit 1; }
+          cat install.log
+          if grep "agent.service not found" install.log; then exit 1; fi
           KEEP_AGENT=1 CLIENT=/usr/bin/easybackup .github/scripts/agent-smoke-test.sh
-          sudo apt-get install -y --reinstall ./dist/*.deb
+          sudo apt-get install -y --reinstall ./dist/easybackup_*.deb
           systemctl is-active easybackup-agent
           sudo apt-get purge -y easybackup
           test ! -e /etc/systemd/system/easybackup-agent.service
           test ! -e /etc/easybackup
           test ! -e /usr/bin/easybackup
-      - name: Install and remove the rpm
+      - name: Install, use and purge the server's deb
+        run: |
+          sudo apt-get install -y ./dist/easybackup-server_*.deb ./dist/easybackup_*.deb
+          for _ in $(seq 20); do
+            if curl -ksf https://127.0.0.1:8787/v1/info; then break; fi
+            sleep 0.5
+          done
+          systemctl is-enabled easybackup-server
+          test "$(sudo stat -c '%U %a' /var/lib/easybackup)" = "easybackup 700"
+          server=(sudo easybackup-server --data /var/lib/easybackup)
+          password="$(openssl rand -hex 16)"
+          "${server[@]}" user add admin --password-stdin <<< "$password"
+          sudo easybackup register https://127.0.0.1:8787 --user admin --password-stdin \
+            --fingerprint "$("${server[@]}" --fingerprint)" --name ci <<< "$password"
+          sudo easybackup backup /etc/hostname
+          # An upgrade keeps the backups, and has the service running again.
+          sudo apt-get install -y --reinstall ./dist/easybackup-server_*.deb
+          sleep 3
+          systemctl is-active easybackup-server
+          sudo easybackup restore latest --target restored
+          diff /etc/hostname "$(sudo find restored -name hostname)"
+          sudo apt-get purge -y easybackup-server
+          test ! -e /usr/bin/easybackup-server
+          if systemctl is-active easybackup-server; then exit 1; fi
+          sudo test -d /var/lib/easybackup/objects
+      - name: Install and remove the rpms
         run: |
           docker run --rm -v "$PWD/dist:/dist" fedora:latest sh -ec '
             dnf install -y /dist/*.rpm
             easybackup --version
-            dnf remove -y easybackup
-            test ! -e /usr/bin/easybackup'
+            easybackup-server --version
+            getent passwd easybackup
+            dnf remove -y easybackup easybackup-server
+            test ! -e /usr/bin/easybackup
+            test ! -e /usr/bin/easybackup-server'
 
   macos:
     name: Mac installer

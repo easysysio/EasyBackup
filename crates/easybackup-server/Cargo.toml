@@ -46,3 +46,42 @@ ureq = { version = "3", features = ["json"], default-features = false }
 filetime.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+
+# The Linux packages. The binary in them is linked statically, so one package
+# works on every distribution.
+[package.metadata.deb]
+name = "easybackup-server"
+maintainer = "EasyBackup contributors"
+section = "admin"
+priority = "optional"
+# For useradd and groupadd.
+depends = "passwd"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+Stores the backups of any number of machines in one place, keeping what they \
+have in common only once. Runs as a service, with a web page on port 8787."""
+maintainer-scripts = "../../packaging/linux/server/deb"
+assets = [
+    ["target/release/easybackup-server", "usr/bin/", "755"],
+    ["../../deploy/easybackup-server.service", "usr/lib/systemd/system/", "644"],
+    ["../../packaging/linux/server/post-install.sh", "usr/lib/easybackup-server/post-install", "755"],
+    ["../../README.md", "usr/share/doc/easybackup-server/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "easybackup-server"
+assets = [
+    { source = "target/release/easybackup-server", dest = "/usr/bin/easybackup-server", mode = "755" },
+    { source = "../../deploy/easybackup-server.service", dest = "/usr/lib/systemd/system/easybackup-server.service", mode = "644" },
+    { source = "../../packaging/linux/server/post-install.sh", dest = "/usr/lib/easybackup-server/post-install", mode = "755" },
+    { source = "../../README.md", dest = "/usr/share/doc/easybackup-server/README.md", mode = "644", doc = true },
+    { source = "../../LICENSE", dest = "/usr/share/licenses/easybackup-server/LICENSE", mode = "644" },
+]
+auto-req = "disabled"
+post_install_script = "packaging/linux/server/rpm/post.sh"
+pre_uninstall_script = "packaging/linux/server/rpm/preun.sh"
+
+# By path, as the package has another name on openSUSE than on Fedora.
+[package.metadata.generate-rpm.requires]
+"/usr/sbin/useradd" = "*"
+"/usr/sbin/groupadd" = "*"

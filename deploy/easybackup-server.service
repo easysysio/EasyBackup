@@ -1,10 +1,16 @@
-# Install to /etc/systemd/system/easybackup-server.service
+# Installed by the easybackup-server package. Without the package:
 #
-#   useradd --system --home /var/lib/easybackup --create-home easybackup
-#   install -m 0755 easybackup-server /usr/local/bin/
-#   easybackup-server --data /var/lib/easybackup user add admin   # asks for a password
+#   install -m 0755 easybackup-server /usr/bin/
+#   useradd --system --home-dir /var/lib/easybackup --no-create-home easybackup
+#   install -m 0644 easybackup-server.service /etc/systemd/system/
 #   systemctl enable --now easybackup-server
-#   journalctl -u easybackup-server | grep fingerprint   # clients ask for this
+#
+# To change a setting, run `systemctl edit easybackup-server` and add, for example:
+#
+#   [Service]
+#   Environment=EASYBACKUP_LISTEN=0.0.0.0:9000
+#
+# `easybackup-server --help` lists the variables.
 [Unit]
 Description=EasyBackup storage server
 Documentation=https://github.com/easysysio/EasyBackup
@@ -15,15 +21,16 @@ Wants=network-online.target
 Type=exec
 User=easybackup
 Group=easybackup
-ExecStart=/usr/local/bin/easybackup-server \
-    --data /var/lib/easybackup \
-    --listen 0.0.0.0:8787
+Environment=EASYBACKUP_DATA=/var/lib/easybackup
+Environment=EASYBACKUP_LISTEN=0.0.0.0:8787
+ExecStart=/usr/bin/easybackup-server
 Restart=on-failure
 RestartSec=5s
 
-# The server only ever needs its own data directory.
+# The server only ever needs its own data directory, and nobody else needs it.
 StateDirectory=easybackup
-ReadWritePaths=/var/lib/easybackup
+StateDirectoryMode=0700
+UMask=0077
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
