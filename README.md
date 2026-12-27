@@ -43,21 +43,109 @@ costs no extra space.
  └──────────────────┘                            └───────────────────────┘
 ```
 
-## Quick start
+## Install
 
-The client comes from the [package repository](#installing-the-client). The
-server has no package yet: take `easybackup-server` out of the archive for your
-system on the [releases page](https://github.com/easysysio/EasyBackup/releases),
-or use Docker. Or build both, which is what the commands below assume:
+### The client
+
+Packages and installers are published, signed, at
+[repo.easysys.io/easybackup](https://repo.easysys.io/easybackup/stable/). Your
+package manager picks the right processor, and brings later versions along with
+the system's other updates.
+
+**Debian / Ubuntu / 64-bit Raspberry Pi OS**
 
 ```bash
-cargo build --release
+curl -fsSL https://repo.easysys.io/easybackup/stable/debian/key.gpg \
+  | sudo gpg --dearmor -o /usr/share/keyrings/easysys.gpg
+echo "deb [signed-by=/usr/share/keyrings/easysys.gpg] https://repo.easysys.io/easybackup/stable/debian ./" \
+  | sudo tee /etc/apt/sources.list.d/easybackup.list
+sudo apt update && sudo apt install easybackup
 ```
+
+**RHEL / Fedora**
+
+```bash
+sudo tee /etc/yum.repos.d/easybackup.repo >/dev/null <<'EOF'
+[easybackup]
+name=EasyBackup
+baseurl=https://repo.easysys.io/easybackup/stable/redhat
+enabled=1
+gpgcheck=1
+gpgkey=https://repo.easysys.io/easybackup/stable/redhat/key.gpg
+EOF
+sudo dnf install easybackup
+```
+
+**openSUSE / SLES**
+
+```bash
+sudo zypper addrepo -fg https://repo.easysys.io/easybackup/stable/redhat easybackup
+sudo zypper install easybackup
+```
+
+**macOS and Windows**
+
+Download the newest installer for
+[macOS](https://repo.easysys.io/easybackup/stable/macos/) or
+[Windows](https://repo.easysys.io/easybackup/stable/windows/) and open it. To
+upgrade, install the newer one over it. `SHA256SUMS` beside it lists its
+checksum, signed with the key in `key.gpg`.
+
+The same files are on the
+[releases page](https://github.com/easysysio/EasyBackup/releases). Then
+[register the machine](#2-register-a-client).
+
+#### What gets installed
+
+The installers put `easybackup` on the PATH, keep the settings and a running
+agent across upgrades, and make sure that only an administrator can change the
+program the agent runs as root.
+
+| System | File | Installs |
+| --- | --- | --- |
+| 64-bit Windows 10 and later | `EasyBackup-<version>-windows-setup.exe` | Start menu entry and command |
+| macOS 11 and later | `EasyBackup-<version>-macos.pkg` | EasyBackup in Applications and the command; Apple silicon and Intel in one |
+| Debian, Ubuntu, 64-bit Raspberry Pi OS | `easybackup_<version>-1_<arch>.deb` | The command; amd64, arm64 |
+| Fedora, RHEL, openSUSE | `easybackup-<version>-1.<arch>.rpm` | The command; x86_64, aarch64 |
+
+The macOS and Windows installers are not signed with a certificate from Apple or
+Microsoft, so both systems warn about an unknown developer. On macOS, allow it
+under System Settings → Privacy & Security; on Windows, choose **More info**,
+then **Run anyway**.
+
+To remove the client, use the package manager or, on Windows, the list of
+installed apps. Settings are kept, except by `apt purge`. On macOS:
+
+```bash
+sudo easybackup --system agent uninstall
+sudo rm -rf /Applications/EasyBackup.app /usr/local/bin/easybackup
+sudo pkgutil --forget io.easysys.easybackup
+```
+
+### The server
+
+The server is not in the package repository yet. On the machine that will hold the
+backups, download the archive for its system from the
+[releases page](https://github.com/easysysio/EasyBackup/releases), unpack it, and
+put `easybackup-server` on the PATH. On Linux and macOS:
+
+```bash
+tar -xzf easybackup-*.tar.gz
+sudo mkdir -p /usr/local/bin && sudo install -m 0755 easybackup-*/easybackup-server /usr/local/bin/
+```
+
+To have it start with a Linux machine, follow the steps at the top of
+[deploy/easybackup-server.service](deploy/easybackup-server.service).
+
+## Quick start
+
+[Install](#install) the server on one machine, and the client on each machine you
+want to back up.
 
 ### 1. Start the server
 
 ```bash
-./target/release/easybackup-server --data /var/lib/easybackup
+sudo easybackup-server --data /var/lib/easybackup
 ```
 
 Then open `https://localhost:8787`, or the server's own address from another
@@ -69,7 +157,7 @@ can create it. To have it in place before the server starts, create it on the
 command line instead:
 
 ```bash
-./target/release/easybackup-server --data /var/lib/easybackup user add admin
+sudo easybackup-server --data /var/lib/easybackup user add admin
 ```
 
 It listens on `0.0.0.0:8787` by default, and serves its web interface there.
@@ -77,7 +165,7 @@ The first start generates a certificate and prints its **fingerprint**, which is
 what clients use to recognise this server. To see it again:
 
 ```bash
-./target/release/easybackup-server --data /var/lib/easybackup --fingerprint
+sudo easybackup-server --data /var/lib/easybackup --fingerprint
 ```
 
 If you have a certificate from a public authority, pass `--tls-cert` and
@@ -87,23 +175,9 @@ after renewing it. Behind a reverse proxy that adds TLS, use `--no-tls`.
 To run it without any sign-in — only sensible on a trusted network — pass
 `--allow-anonymous`; to serve the API without the web interface, pass `--no-web`.
 
-With Docker instead:
-
-```bash
-docker compose -f deploy/docker-compose.yml up -d
-```
-
 ### 2. Register a client
 
-[Install the client](#installing-the-client) on the machine you want to back up.
-If you built it yourself, put it where root can run it and nobody else can
-replace it:
-
-```bash
-sudo mkdir -p /usr/local/bin && sudo install -m 0755 target/release/easybackup /usr/local/bin/
-```
-
-Then:
+On the machine you want to back up:
 
 ```bash
 sudo easybackup register https://backup.lan:8787
@@ -405,99 +479,10 @@ for the endpoints, the manifest schema and what a third-party client has to do.
 - **Restores.** Manifest paths are validated before anything is written, so a
   hostile or corrupted manifest cannot escape the restore target.
 
-## Installing the client
-
-Packages and installers are published, signed, at
-[repo.easysys.io/easybackup](https://repo.easysys.io/easybackup/stable/). Your
-package manager picks the right processor, and brings later versions along with
-the system's other updates.
-
-**Debian / Ubuntu / 64-bit Raspberry Pi OS**
-
-```bash
-curl -fsSL https://repo.easysys.io/easybackup/stable/debian/key.gpg \
-  | sudo gpg --dearmor -o /usr/share/keyrings/easysys.gpg
-echo "deb [signed-by=/usr/share/keyrings/easysys.gpg] https://repo.easysys.io/easybackup/stable/debian ./" \
-  | sudo tee /etc/apt/sources.list.d/easybackup.list
-sudo apt update && sudo apt install easybackup
-```
-
-**RHEL / Fedora**
-
-```bash
-sudo tee /etc/yum.repos.d/easybackup.repo >/dev/null <<'EOF'
-[easybackup]
-name=EasyBackup
-baseurl=https://repo.easysys.io/easybackup/stable/redhat
-enabled=1
-gpgcheck=1
-gpgkey=https://repo.easysys.io/easybackup/stable/redhat/key.gpg
-EOF
-sudo dnf install easybackup
-```
-
-**openSUSE / SLES**
-
-```bash
-sudo zypper addrepo -fg https://repo.easysys.io/easybackup/stable/redhat easybackup
-sudo zypper install easybackup
-```
-
-**macOS and Windows**
-
-Download the newest installer for
-[macOS](https://repo.easysys.io/easybackup/stable/macos/) or
-[Windows](https://repo.easysys.io/easybackup/stable/windows/) and open it. To
-upgrade, install the newer one over it. `SHA256SUMS` beside it lists its
-checksum, signed with the key in `key.gpg`.
-
-The same files are on the
-[releases page](https://github.com/easysysio/EasyBackup/releases). Then
-[register the machine](#2-register-a-client).
-
-### What gets installed
-
-The installers put `easybackup` on the PATH, keep the settings and a running
-agent across upgrades, and make sure that only an administrator can change the
-program the agent runs as root.
-
-| System | File | Installs |
-| --- | --- | --- |
-| 64-bit Windows 10 and later | `EasyBackup-<version>-windows-setup.exe` | Start menu entry and command |
-| macOS 11 and later | `EasyBackup-<version>-macos.pkg` | EasyBackup in Applications and the command; Apple silicon and Intel in one |
-| Debian, Ubuntu, 64-bit Raspberry Pi OS | `easybackup_<version>-1_<arch>.deb` | The command; amd64, arm64 |
-| Fedora, RHEL, openSUSE | `easybackup-<version>-1.<arch>.rpm` | The command; x86_64, aarch64 |
-
-The macOS and Windows installers are not signed with a certificate from Apple or
-Microsoft, so both systems warn about an unknown developer. On macOS, allow it under System Settings →
-Privacy & Security; on Windows, choose **More info**, then **Run anyway**.
-
-To remove the client, use the package manager or, on Windows, the list of
-installed apps. Settings are kept, except by `apt purge`. On macOS:
-
-```bash
-sudo easybackup --system agent uninstall
-sudo rm -rf /Applications/EasyBackup.app /usr/local/bin/easybackup
-sudo pkgutil --forget io.easysys.easybackup
-```
-
-### Making a release
-
-The release workflow builds all of them, and installs and tries each on a real
-machine before anything is published. It runs when a tag such as `v0.1.0` is
-pushed, or by hand from the Actions page. The notes of a release are its section
-in [CHANGELOG.md](CHANGELOG.md), which has to be there before the tag is pushed.
-The `github2repo.sh` script of the EasyBackup-repo project then copies the
-release to the package repository.
-
-To build them yourself, see the scripts in `packaging/`;
-`packaging/macos/build.sh` needs only a Mac and Rust.
-
 ## Platforms
 
-Linux, macOS and Windows, on 64-bit processors. The CI workflow runs the full
-test suite on all three operating systems. Releases ship the server and the client,
-which has a window on Windows and macOS:
+The server and the client run on Linux, macOS and Windows, on 64-bit processors.
+The client has a window on Windows and macOS:
 
 | System | Processor | Window |
 | --- | --- | --- |
@@ -505,29 +490,11 @@ which has a window on Windows and macOS:
 | macOS | Apple silicon and Intel | yes |
 | Windows | 64-bit Intel/AMD; Windows 11 on ARM runs it too | yes |
 
-More will follow once these have proven themselves. The code is not tied to them,
-so other systems that Rust supports can be tried by building from source.
+More will follow once these have proven themselves.
 
 Platform differences are handled rather than ignored: Unix permission bits and
 symlinks are stored and reapplied, Windows restores what it can and reports what
 it cannot, and manifest paths are always `/`-separated.
-
-Cross-compiling the client from macOS to musl needs a musl C toolchain (`ring`,
-via rustls, builds C code). The release workflow builds each target on a matching
-runner instead.
-
-## Development
-
-```bash
-cargo test --workspace     # unit tests plus the end-to-end suite
-cargo clippy --workspace --all-targets -- -D warnings
-cargo audit                # known vulnerabilities in the dependencies
-cargo fmt --all
-```
-
-`crates/easybackup-server/tests/end_to_end.rs` starts a real server on a real
-socket and drives it with the real client: backup, restore, deduplication,
-filters, authentication and path-traversal defences.
 
 ## What EasyBackup does not do
 
