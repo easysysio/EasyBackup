@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `cargo audit` runs on every push and every week, and a release is only built when it passes.
 - Release notes, with a line for each change.
+- The README explains how to install from the package repository at repo.easysys.io.
 
 ### Changed
 
