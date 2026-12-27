@@ -98,6 +98,10 @@ enum UserAction {
     /// Add a user; asks for the password
     Add {
         name: String,
+        /// Let them delete snapshots and manage users and clients; the first
+        /// user always can
+        #[arg(long)]
+        admin: bool,
         /// Read the password from standard input instead of asking
         #[arg(long)]
         password_stdin: bool,
@@ -158,19 +162,22 @@ async fn main() -> Result<()> {
     let tokens = collect_tokens(&args)?;
     let auth = Auth::new(&args.data, tokens.clone(), args.allow_anonymous);
     let credentials = auth.credentials.current()?;
-    if tokens.is_empty() && credentials.is_empty() && !args.allow_anonymous {
+    if args.no_web && tokens.is_empty() && credentials.is_empty() && !args.allow_anonymous {
         anyhow::bail!(
-            "nobody can sign in yet.\n\n\
-             Create an account for yourself, then start the server again:\n    \
-             easybackup-server --data {data} user add <name>\n\n\
-             Sign in to its web page to add the machines you want to back up.\n\n\
+            "nothing can use this server yet, and it is started without its web page.\n\n\
+             Start it without --no-web to set it up in a browser, or add a machine with:\n    \
+             easybackup-server --data {data} client add <name>\n\n\
              Or, if this server is only reachable from a trusted network, run it open:\n    \
-             easybackup-server --allow-anonymous\n\n\
-             Running it through cargo? The server's flags go after `--`:\n    \
-             cargo run -p easybackup-server -- --data {data} user add <name>",
+             easybackup-server --allow-anonymous",
             data = args.data.display()
         );
     }
+    // First run: the web page asks for the administrator's name and password.
+    let setup_code = if credentials.users.is_empty() && !args.no_web && !args.allow_anonymous {
+        Some(auth.offer_setup().context("could not generate a setup code")?)
+    } else {
+        None
+    };
     if !tokens.is_empty() {
         tracing::warn!(
             "{} full-access token(s) configured: any machine holding one can delete every backup",
@@ -220,6 +227,10 @@ async fn main() -> Result<()> {
         None => {}
     }
 
+    if let Some(code) = &setup_code {
+        print_setup_link(code, bound, tls.is_some(), tls.is_some() && args.tls_cert.is_none());
+    }
+
     serve(listener, app, tls.as_ref(), shutdown_signal())
         .await
         .context("the server stopped unexpectedly")?;
@@ -238,9 +249,10 @@ fn manage(args: &Args, command: &Command) -> Result<()> {
     let credentials = CredentialStore::new(&args.data);
     match command {
         Command::User { action } => match action {
-            UserAction::Add { name, password_stdin } => {
-                credentials.add_user(name, &read_password(*password_stdin)?)?;
-                println!("added {name}, who can now sign in to the web page");
+            UserAction::Add { name, admin, password_stdin } => {
+                let user = credentials.add_user(name, &read_password(*password_stdin)?, *admin)?;
+                let role = if user.admin { "administrator" } else { "user" };
+                println!("added {role} {name}, who can now sign in to the web page");
             }
             UserAction::Password { name, password_stdin } => {
                 credentials.set_password(name, &read_password(*password_stdin)?)?;
@@ -252,7 +264,7 @@ fn manage(args: &Args, command: &Command) -> Result<()> {
             }
             UserAction::List => {
                 for user in &credentials.current()?.users {
-                    println!("{}", user.name);
+                    println!("{}{}", user.name, if user.admin { " (administrator)" } else { "" });
                 }
             }
         },
@@ -280,6 +292,28 @@ fn manage(args: &Args, command: &Command) -> Result<()> {
         },
     }
     Ok(())
+}
+
+/// Tells whoever started the server how to create the first account. Printed
+/// rather than logged, so that no log filter can hide it.
+fn print_setup_link(code: &str, bound: SocketAddr, secure: bool, own_certificate: bool) {
+    let scheme = if secure { "https" } else { "http" };
+    let everywhere = bound.ip().is_unspecified();
+    let host = if everywhere { format!("localhost:{}", bound.port()) } else { bound.to_string() };
+    eprintln!(
+        "\nThis server has no accounts yet. Create the administrator account in a browser:\n\n    \
+         {scheme}://{host}/#setup={code}\n"
+    );
+    if everywhere {
+        eprintln!("From another computer, put this one's name or address in place of `localhost`.");
+    }
+    if own_certificate {
+        eprintln!(
+            "The browser warns about the certificate the first time, because this server made \
+             its own."
+        );
+    }
+    eprintln!("Keep the link to yourself: it works until the account exists.\n");
 }
 
 fn read_password(from_stdin: bool) -> Result<String> {

@@ -16,6 +16,7 @@ const state = {
   info: null,
   who: null,
   clients: [],
+  users: [],
   repos: [],
   snapshots: [],
   manifest: null,
@@ -148,27 +149,102 @@ async function apiJson(path, options) {
 function showSignIn(message) {
   byId("app").hidden = true;
   byId("sign-out").hidden = true;
-  byId("sign-in").hidden = false;
-  const error = byId("sign-in-error");
+  const settingUp = Boolean(state.info) && !state.info.has_users;
+  byId("sign-in").hidden = settingUp;
+  byId("setup").hidden = !settingUp;
+  const error = byId(settingUp ? "setup-error" : "sign-in-error");
   error.textContent = message || "";
   error.hidden = !message;
-  byId("no-users").hidden = !state.info || state.info.has_users;
   // Nothing of the last session may stay behind on the page.
   state.who = null;
   state.manifest = null;
   byId("who").textContent = "";
   byId("snapshot-detail").hidden = true;
   if (byId("token-dialog").open) closeTokenDialog();
+  if (byId("password-dialog").open) closePasswordDialog();
+  byId("user-form").reset();
+  byId("change-password").hidden = true;
   byId("password").value = "";
-  byId(byId("username").value ? "password" : "username").focus();
+  if (settingUp) showSetup();
+  else byId(byId("username").value ? "password" : "username").focus();
 }
+
+// The link the server prints carries the setup code after the `#`, which
+// browsers never send anywhere.
+function showSetup() {
+  const linked = location.hash.match(/^#setup=(\w+)$/);
+  if (linked) byId("setup-code").value = linked[1];
+  byId("setup-code-field").hidden = Boolean(linked);
+  byId(linked ? "setup-password" : "setup-code").focus();
+}
+
+// Opening the link in a tab that already shows this page does not reload it.
+window.addEventListener("hashchange", () => {
+  if (!byId("setup").hidden) showSignIn();
+});
+
+byId("setup-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const fail = (message) => {
+    byId("setup-error").textContent = message;
+    byId("setup-error").hidden = false;
+  };
+  if (byId("setup-password").value !== byId("setup-again").value) {
+    fail("Those passwords are not the same.");
+    return;
+  }
+  const button = event.target.querySelector("button[type=submit]");
+  button.disabled = true;
+  try {
+    state.who = await apiJson("/v1/setup", {
+      method: "POST",
+      body: JSON.stringify({
+        code: byId("setup-code").value.trim(),
+        username: byId("setup-username").value.trim(),
+        password: byId("setup-password").value,
+      }),
+    });
+    state.info.has_users = true;
+    event.target.reset();
+    history.replaceState(null, "", location.pathname);
+    await loadEverything();
+    showApp();
+  } catch (error) {
+    if (error.message === "unauthorized") return;
+    // Somebody may have created the account in the meantime.
+    state.info = await fetch("/v1/info").then((response) => response.json(), () => state.info);
+    if (state.info.has_users) {
+      showSignIn(error.message);
+    } else {
+      // A link from before a restart carries an old code: let it be corrected.
+      byId("setup-code-field").hidden = false;
+      fail(error.message);
+    }
+  } finally {
+    button.disabled = false;
+  }
+});
 
 function showApp() {
   byId("sign-in").hidden = true;
+  byId("setup").hidden = true;
   byId("app").hidden = false;
   const signedIn = state.who && state.who.kind === "user";
   byId("sign-out").hidden = !signedIn;
+  byId("change-password").hidden = !signedIn;
   byId("who").textContent = signedIn ? state.who.name : "";
+
+  // The server decides what is allowed; this only hides what would be refused.
+  for (const element of document.querySelectorAll("[data-needs]")) {
+    element.hidden = element.dataset.needs === "accounts" ? !managesUsers() : !state.who.admin;
+  }
+  // Somebody else may have been looking at a tab this person does not have.
+  const current = document.querySelector('.tab[aria-selected="true"]');
+  if (!current || current.hidden) selectTab("overview");
+}
+
+function managesUsers() {
+  return state.who.admin && state.who.kind === "user";
 }
 
 byId("sign-in-form").addEventListener("submit", async (event) => {
@@ -299,11 +375,14 @@ function renderSnapshots() {
           text: "Browse",
           onclick: () => openSnapshot(snapshot.repo, snapshot.id),
         }),
-        el("button", {
-          class: "link",
-          text: "Forget",
-          onclick: () => forgetSnapshot(snapshot),
-        }),
+        // Refused to anybody else.
+        state.who.admin
+          ? el("button", {
+              class: "link",
+              text: "Forget",
+              onclick: () => forgetSnapshot(snapshot),
+            })
+          : null,
       ]),
     ]),
   );
@@ -405,14 +484,17 @@ function renderEntries() {
 // ---- actions --------------------------------------------------------------
 
 async function loadEverything() {
-  const [stats, repos, clients] = await Promise.all([
+  const [stats, repos, clients, users] = await Promise.all([
     apiJson("/v1/stats"),
     apiJson("/v1/repos"),
-    apiJson("/v1/clients"),
+    state.who.admin ? apiJson("/v1/clients") : [],
+    managesUsers() ? apiJson("/v1/users") : [],
   ]);
   state.repos = repos;
   state.clients = clients;
+  state.users = users;
   renderClients();
+  renderUsers();
   renderStats(stats);
   renderRepos();
   renderRepoFilter();
@@ -554,6 +636,125 @@ async function revokeClient(client) {
     toast(error.message, true);
   }
 }
+
+// ---- users ----------------------------------------------------------------
+
+function renderUsers() {
+  const rows = state.users.map((user) => {
+    const own = user.name === state.who.name;
+    return el("tr", {}, [
+      el("td", { text: own ? `${user.name} (you)` : user.name }),
+      el("td", { text: user.admin ? "Administrator" : "User" }),
+      el("td", { text: formatTime(user.created_at) }),
+      el(
+        "td",
+        {},
+        own
+          ? []
+          : [
+              el("button", {
+                class: "link",
+                text: "Reset password",
+                onclick: () => openPasswordDialog(user.name),
+              }),
+              el("button", { class: "link", text: "Remove", onclick: () => removeUser(user) }),
+            ],
+      ),
+    ]);
+  });
+  byId("users-table").replaceChildren(table(["Name", "Role", "Added", ""], rows));
+}
+
+async function reloadUsers() {
+  state.users = await apiJson("/v1/users");
+  renderUsers();
+}
+
+byId("user-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  try {
+    const user = await apiJson("/v1/users", {
+      method: "POST",
+      body: JSON.stringify({
+        name: byId("user-name").value.trim(),
+        password: byId("user-password").value,
+        admin: byId("user-admin").checked,
+      }),
+    });
+    form.reset();
+    toast(`Added ${user.name}`);
+    await reloadUsers();
+  } catch (error) {
+    toast(error.message, true);
+  }
+});
+
+async function removeUser(user) {
+  const confirmed = await confirmAction(
+    `Remove ${user.name}?`,
+    "They are signed out and can no longer sign in. Backups and clients are not affected.",
+  );
+  if (!confirmed) return;
+  try {
+    await api(`/v1/users/${encodeURIComponent(user.name)}`, { method: "DELETE" });
+    toast(`Removed ${user.name}`);
+    await reloadUsers();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+// Whose password the dialog changes; null for one's own.
+let passwordFor = null;
+
+function openPasswordDialog(name) {
+  passwordFor = name;
+  byId("password-form").reset();
+  byId("password-error").hidden = true;
+  byId("password-title").textContent = name ? `New password for ${name}` : "Change your password";
+  byId("current-password-field").hidden = Boolean(name);
+  byId("current-password").required = !name;
+  byId("password-dialog").showModal();
+}
+
+function closePasswordDialog() {
+  byId("password-form").reset();
+  byId("password-dialog").close();
+}
+
+byId("change-password").addEventListener("click", () => openPasswordDialog(null));
+byId("password-cancel").addEventListener("click", closePasswordDialog);
+byId("password-dialog").addEventListener("cancel", closePasswordDialog);
+byId("password-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const error = byId("password-error");
+  const password = byId("new-password").value;
+  error.hidden = true;
+  try {
+    if (password !== byId("repeat-password").value) {
+      throw new Error("the new passwords are not the same");
+    }
+    if (passwordFor) {
+      await api(`/v1/users/${encodeURIComponent(passwordFor)}/password`, {
+        method: "PUT",
+        body: JSON.stringify({ password }),
+      });
+    } else {
+      await api("/v1/session/password", {
+        method: "POST",
+        body: JSON.stringify({ current: byId("current-password").value, password }),
+      });
+    }
+    closePasswordDialog();
+    toast("Password changed");
+  } catch (failure) {
+    error.textContent = failure.message;
+    error.hidden = false;
+  }
+});
+
+// ---- maintenance ----------------------------------------------------------
 
 byId("run-gc").addEventListener("click", async () => {
   const confirmed = await confirmAction(

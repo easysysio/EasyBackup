@@ -15,12 +15,13 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router, middleware};
 use easybackup_core::manifest::{EntryKind, PROTOCOL_VERSION, Snapshot, SnapshotSummary};
 use easybackup_core::protocol::{
-    ClientInfo, ErrorBody, GcReport, Identity, MissingChunksRequest, MissingChunksResponse,
-    NewClientRequest, NewClientResponse, RepoInfo, ServerInfo, ServerStats, SignInRequest,
+    ChangePasswordRequest, ClientInfo, ErrorBody, GcReport, Identity, MissingChunksRequest,
+    MissingChunksResponse, NewClientRequest, NewClientResponse, NewUserRequest, RepoInfo,
+    ServerInfo, ServerStats, SetPasswordRequest, SetupRequest, SignInRequest, UserInfo,
 };
 
 use crate::auth::{Auth, Principal, Refusal, SESSION_COOKIE, SignInError};
-use crate::credentials::CredentialError;
+use crate::credentials::{CredentialError, User};
 use crate::store::{Store, StoreError};
 
 /// Manifests of very large trees are big, but not unbounded.
@@ -57,6 +58,13 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/clients/{name}", axum::routing::delete(remove_client))
         .layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES));
 
+    let users = Router::new()
+        .route("/v1/session/password", post(change_password))
+        .route("/v1/users", get(list_users).post(add_user))
+        .route("/v1/users/{name}", axum::routing::delete(remove_user))
+        .route("/v1/users/{name}/password", put(set_password))
+        .layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES));
+
     let rest = Router::new()
         .route("/v1/whoami", get(whoami))
         .route("/v1/repos", get(list_repos))
@@ -70,6 +78,7 @@ pub fn router(state: AppState) -> Router {
     let protected = chunks
         .merge(manifests)
         .merge(clients)
+        .merge(users)
         .merge(rest)
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
 
@@ -84,6 +93,8 @@ pub fn router(state: AppState) -> Router {
         .merge(protected);
 
     if state.serve_web {
+        router = router
+            .route("/v1/setup", post(set_up).layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES)));
         // The page itself is public; everything it displays is fetched from the
         // API once the visitor has signed in.
         router = router
@@ -155,16 +166,40 @@ impl<S: Send + Sync> FromRequestParts<S> for Admin {
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, ApiError> {
         match parts.extensions.get::<Principal>() {
             Some(principal) if principal.is_admin() => Ok(Admin(principal.clone())),
+            Some(principal @ Principal::User { .. }) => Err(ApiError(
+                StatusCode::FORBIDDEN,
+                format!("{principal} may browse and download; only administrators may do this"),
+            )),
             Some(principal) => Err(ApiError(
                 StatusCode::FORBIDDEN,
                 format!(
                     "{principal} may back up and restore, but not do this; \
-                     sign in to the web interface instead"
+                     an administrator can, on the server's web page"
                 ),
             )),
             // The route was added outside the `authorize` layer.
             None => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())),
         }
+    }
+}
+
+/// Extracted by handlers that manage accounts: an administrator who signed in
+/// with a password. A full-access token is not enough, because an account made
+/// with a stolen one would outlive the token.
+struct AccountAdmin(Principal);
+
+impl<S: Send + Sync> FromRequestParts<S> for AccountAdmin {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        let Admin(principal) = Admin::from_request_parts(parts, state).await?;
+        if matches!(principal, Principal::User { .. }) {
+            return Ok(Self(principal));
+        }
+        Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "accounts are managed by an administrator who has signed in with a password".into(),
+        ))
     }
 }
 
@@ -228,29 +263,167 @@ async fn sign_in(
     headers: HeaderMap,
     Json(request): Json<SignInRequest>,
 ) -> Result<Response, ApiError> {
-    let result = state.auth.sign_in(address.ip(), &request.username, request.password).await;
-    let (token, principal) = match result {
-        Ok(session) => session,
-        Err(SignInError::WrongPassword) => {
-            // Not the name: people type passwords into the wrong box.
-            tracing::warn!(address = %address.ip(), "failed sign-in");
-            return Err(ApiError(StatusCode::UNAUTHORIZED, "wrong name or password".into()));
+    let (token, principal) = state
+        .auth
+        .sign_in(address.ip(), &request.username, request.password)
+        .await
+        .map_err(|error| sign_in_error(error, address))?;
+    tracing::info!(address = %address.ip(), "{principal} signed in");
+    Ok(session_response(&state, &headers, &token, &principal))
+}
+
+/// Creates the first account and signs it in.
+async fn set_up(
+    State(state): State<AppState>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(request): Json<SetupRequest>,
+) -> Result<Response, ApiError> {
+    if !state.auth.credentials.current()?.users.is_empty() {
+        return Err(CredentialError::Exists("an account".into()).into());
+    }
+    state.auth.check_setup_code(address.ip(), &request.code).map_err(|error| match error {
+        SignInError::WrongPassword => {
+            tracing::warn!(address = %address.ip(), "wrong setup code");
+            ApiError(
+                StatusCode::FORBIDDEN,
+                "that is not the setup code this server printed when it last started".into(),
+            )
         }
-        Err(SignInError::TooManyAttempts { retry_after }) => {
-            tracing::warn!(address = %address.ip(), "sign-in blocked after too many attempts");
+        other => sign_in_error(other, address),
+    })?;
+    let auth = state.auth.clone();
+    let user =
+        off_thread(move || auth.credentials.add_first_user(&request.username, &request.password))
+            .await??;
+    tracing::info!(address = %address.ip(), "created the first account, {}", user.name);
+    let (token, principal) =
+        state.auth.start_session(user).map_err(|error| sign_in_error(error, address))?;
+    Ok(session_response(&state, &headers, &token, &principal))
+}
+
+fn session_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    token: &str,
+    principal: &Principal,
+) -> Response {
+    let cookie = session_cookie(token, is_https(state, headers));
+    ([(header::SET_COOKIE, cookie), no_store()], Json(principal.identity())).into_response()
+}
+
+fn sign_in_error(error: SignInError, address: SocketAddr) -> ApiError {
+    match error {
+        SignInError::WrongPassword => {
+            // Not the name: people type passwords into the wrong box.
+            tracing::warn!(address = %address.ip(), "wrong name or password");
+            ApiError(StatusCode::UNAUTHORIZED, "wrong name or password".into())
+        }
+        SignInError::TooManyAttempts { retry_after } => {
+            tracing::warn!(address = %address.ip(), "blocked after too many wrong passwords");
             let minutes = retry_after.as_secs().div_ceil(60).max(1);
-            return Err(ApiError(
+            ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
                 format!("too many attempts; try again in {minutes} minute(s)"),
-            ));
+            )
         }
-        Err(SignInError::Unavailable) => {
-            return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()));
+        SignInError::Unavailable => {
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
         }
+    }
+}
+
+/// Changes the caller's own password. That ends all their sessions, so this
+/// one is replaced with a new one.
+async fn change_password(
+    State(state): State<AppState>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Json(request): Json<ChangePasswordRequest>,
+) -> Result<Response, ApiError> {
+    let Principal::User { name, .. } = &principal else {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only people have passwords".into()));
     };
-    tracing::info!(address = %address.ip(), "{principal} signed in");
-    let cookie = session_cookie(&token, is_https(&state, &headers));
-    Ok(([(header::SET_COOKIE, cookie), no_store()], Json(principal.identity())).into_response())
+    state.auth.check_password(address.ip(), name, request.current).await.map_err(|error| {
+        match error {
+            // Not 401, which would mean that the session has ended.
+            SignInError::WrongPassword => {
+                tracing::warn!(address = %address.ip(), "wrong current password for {principal}");
+                ApiError(StatusCode::FORBIDDEN, "the current password is wrong".into())
+            }
+            other => sign_in_error(other, address),
+        }
+    })?;
+    let (auth, user) = (state.auth.clone(), name.clone());
+    let user = off_thread(move || {
+        auth.credentials.set_password(&user, &request.password)?;
+        auth.credentials
+            .current()?
+            .user(&user)
+            .cloned()
+            .ok_or_else(|| CredentialError::NotFound(format!("user `{user}`")))
+    })
+    .await??;
+    tracing::info!("{principal} changed their password");
+    let (token, principal) =
+        state.auth.start_session(user).map_err(|error| sign_in_error(error, address))?;
+    Ok(session_response(&state, &headers, &token, &principal))
+}
+
+fn user_info(user: &User) -> UserInfo {
+    UserInfo { name: user.name.clone(), admin: user.admin, created_at: user.created_at.clone() }
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    _: AccountAdmin,
+) -> Result<Json<Vec<UserInfo>>, ApiError> {
+    Ok(Json(state.auth.credentials.current()?.users.iter().map(user_info).collect()))
+}
+
+async fn add_user(
+    State(state): State<AppState>,
+    AccountAdmin(admin): AccountAdmin,
+    Json(request): Json<NewUserRequest>,
+) -> Result<(StatusCode, Json<UserInfo>), ApiError> {
+    let auth = state.auth.clone();
+    let user = off_thread(move || {
+        auth.credentials.add_user(&request.name, &request.password, request.admin)
+    })
+    .await??;
+    tracing::info!(user = %user.name, admin = user.admin, "account added by {admin}");
+    Ok((StatusCode::CREATED, Json(user_info(&user))))
+}
+
+async fn remove_user(
+    State(state): State<AppState>,
+    AccountAdmin(admin): AccountAdmin,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let (auth, removed) = (state.auth.clone(), name.clone());
+    off_thread(move || auth.credentials.remove_user(&removed)).await??;
+    tracing::info!(user = %name, "account removed by {admin}");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_password(
+    State(state): State<AppState>,
+    AccountAdmin(admin): AccountAdmin,
+    Path(name): Path<String>,
+    Json(request): Json<SetPasswordRequest>,
+) -> Result<StatusCode, ApiError> {
+    // Otherwise a session left open would be enough to take the account over.
+    if matches!(&admin, Principal::User { name: own, .. } if own.eq_ignore_ascii_case(&name)) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "changing your own password needs the current one".into(),
+        ));
+    }
+    let (auth, user) = (state.auth.clone(), name.clone());
+    off_thread(move || auth.credentials.set_password(&user, &request.password)).await??;
+    tracing::info!(user = %name, "password reset by {admin}");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn sign_out(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -322,7 +495,17 @@ async fn list_repos(
     Ok(Json(repos))
 }
 
-async fn stats(State(state): State<AppState>, _: Admin) -> Result<Json<ServerStats>, ApiError> {
+async fn stats(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<ServerStats>, ApiError> {
+    // Totals cover every repository.
+    if principal.repo().is_some() {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("{principal} may not see the server's totals"),
+        ));
+    }
     blocking(state, |store| store.stats()).await.map(Json)
 }
 

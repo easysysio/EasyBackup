@@ -20,6 +20,7 @@
       <div class="topbar-meta">
         <span id="server-version" class="muted"></span>
         <span id="who" class="muted"></span>
+        <button id="change-password" class="ghost" hidden>Change password</button>
         <button id="sign-out" class="ghost" hidden>Sign out</button>
       </div>
     </header>
@@ -28,11 +29,6 @@
     <main id="sign-in" class="centered" hidden>
       <form class="card sign-in-card" id="sign-in-form">
         <h1>Sign in</h1>
-        <p id="no-users" class="muted" hidden>
-          Nobody has an account on this server yet. Create one on the server itself, with
-          <code>easybackup-server user add &lt;name&gt;</code> and the same
-          <code>--data</code> directory it runs with, then reload this page.
-        </p>
         <label class="field">
           Name
           <input id="username" type="text" autocomplete="username" autocapitalize="none" required />
@@ -46,17 +42,47 @@
       </form>
     </main>
 
+    <!-- Shown instead while the server has no accounts at all. -->
+    <main id="setup" class="centered" hidden>
+      <form class="card sign-in-card" id="setup-form">
+        <h1>Welcome to EasyBackup</h1>
+        <p class="muted">
+          Create the administrator account. You can add other people afterwards, under Users.
+        </p>
+        <label class="field" id="setup-code-field">
+          Setup code
+          <input id="setup-code" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" required />
+          <span class="muted">The server printed it, with a link to this page, when it started.</span>
+        </label>
+        <label class="field">
+          Name
+          <input id="setup-username" type="text" autocomplete="username" autocapitalize="none" value="admin" required />
+        </label>
+        <label class="field">
+          Password, at least 10 characters
+          <input id="setup-password" type="password" autocomplete="new-password" minlength="10" required />
+        </label>
+        <label class="field">
+          Password again
+          <input id="setup-again" type="password" autocomplete="new-password" required />
+        </label>
+        <button type="submit" class="primary">Create account</button>
+        <p id="setup-error" class="error" hidden></p>
+      </form>
+    </main>
+
     <main id="app" hidden>
       <nav class="tabs" role="tablist">
         <button class="tab" data-tab="overview" role="tab">Overview</button>
         <button class="tab" data-tab="repos" role="tab">Repositories</button>
         <button class="tab" data-tab="snapshots" role="tab">Snapshots</button>
-        <button class="tab" data-tab="clients" role="tab">Clients</button>
+        <button class="tab" data-tab="clients" data-needs="admin" role="tab">Clients</button>
+        <button class="tab" data-tab="users" data-needs="accounts" role="tab">Users</button>
       </nav>
 
       <section id="tab-overview" class="panel" role="tabpanel">
         <div id="stats" class="stat-grid"></div>
-        <div class="card">
+        <div class="card" data-needs="admin">
           <h2>Maintenance</h2>
           <p class="muted">
             Garbage collection deletes chunks that no snapshot references any more. Chunks
@@ -123,7 +149,60 @@
           </div>
         </form>
       </section>
+
+      <section id="tab-users" class="panel" role="tabpanel" hidden>
+        <div class="card">
+          <h2>Users</h2>
+          <p class="muted">
+            Everybody here can browse and download the backups of every machine. Only
+            administrators can delete snapshots and manage users and clients.
+          </p>
+          <div id="users-table"></div>
+        </div>
+        <form class="card" id="user-form">
+          <h2>Add a person</h2>
+          <div class="form-row">
+            <label class="field">
+              Name
+              <input id="user-name" type="text" autocomplete="off" autocapitalize="none" required />
+            </label>
+            <label class="field">
+              Password (at least 10 characters)
+              <input id="user-password" type="password" autocomplete="new-password" minlength="10" required />
+            </label>
+            <label class="inline">
+              <input id="user-admin" type="checkbox" />
+              Administrator
+            </label>
+            <button type="submit" class="primary">Add</button>
+          </div>
+          <p class="muted">Tell them the password; they can change it after signing in.</p>
+        </form>
+      </section>
     </main>
+
+    <dialog id="password-dialog">
+      <form id="password-form">
+        <h2 id="password-title">Change password</h2>
+        <label class="field" id="current-password-field">
+          Current password
+          <input id="current-password" type="password" autocomplete="current-password" />
+        </label>
+        <label class="field">
+          New password (at least 10 characters)
+          <input id="new-password" type="password" autocomplete="new-password" minlength="10" required />
+        </label>
+        <label class="field">
+          New password again
+          <input id="repeat-password" type="password" autocomplete="new-password" required />
+        </label>
+        <p id="password-error" class="error" hidden></p>
+        <menu>
+          <button id="password-cancel" type="button" class="ghost">Cancel</button>
+          <button type="submit" class="primary">Change</button>
+        </menu>
+      </form>
+    </dialog>
 
     <dialog id="token-dialog">
       <h2 id="token-title">Set up the client</h2>

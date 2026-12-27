@@ -3,7 +3,8 @@
 //! - **Machines** send a bearer token that belongs to one client and gives
 //!   access to one repository: enough to back up and restore, not to delete.
 //! - **People** sign in to the web interface with a name and password, and get
-//!   a session cookie. They administer the server.
+//!   a session cookie. Administrators manage the server, its accounts and its
+//!   clients; everybody else can look around and download.
 //! - **Full-access tokens** are given to the server at startup, for scripts.
 //!
 //! What each may do is decided from the [`Principal`] and nowhere else.
@@ -18,7 +19,7 @@ use axum::http::{HeaderMap, Method, header};
 use easybackup_core::protocol::{ClientInfo, Identity, IdentityKind};
 use jiff::Timestamp;
 
-use crate::credentials::{CredentialError, CredentialStore, hash_token, verify_password};
+use crate::credentials::{CredentialError, CredentialStore, User, hash_token, verify_password};
 
 /// The session cookie's name.
 pub const SESSION_COOKIE: &str = "easybackup_session";
@@ -47,7 +48,10 @@ pub enum Principal {
     Anonymous,
     /// Holder of a full-access token.
     Token,
-    User(String),
+    User {
+        name: String,
+        admin: bool,
+    },
     Client {
         name: String,
         repo: String,
@@ -56,7 +60,11 @@ pub enum Principal {
 
 impl Principal {
     pub fn is_admin(&self) -> bool {
-        !matches!(self, Principal::Client { .. })
+        match self {
+            Principal::Anonymous | Principal::Token => true,
+            Principal::User { admin, .. } => *admin,
+            Principal::Client { .. } => false,
+        }
     }
 
     /// The only repository this principal may see, or `None` for all of them.
@@ -75,7 +83,7 @@ impl Principal {
         let (kind, name) = match self {
             Principal::Anonymous => (IdentityKind::Anonymous, None),
             Principal::Token => (IdentityKind::Token, None),
-            Principal::User(name) => (IdentityKind::User, Some(name.clone())),
+            Principal::User { name, .. } => (IdentityKind::User, Some(name.clone())),
             Principal::Client { name, .. } => (IdentityKind::Client, Some(name.clone())),
         };
         Identity { kind, name, repo: self.repo().map(str::to_string), admin: self.is_admin() }
@@ -87,7 +95,7 @@ impl std::fmt::Display for Principal {
         match self {
             Principal::Anonymous => f.write_str("anonymous"),
             Principal::Token => f.write_str("full-access token"),
-            Principal::User(name) => write!(f, "user {name}"),
+            Principal::User { name, .. } => write!(f, "user {name}"),
             Principal::Client { name, .. } => write!(f, "client {name}"),
         }
     }
@@ -145,6 +153,8 @@ pub struct Auth {
     attempts: Mutex<HashMap<IpAddr, Attempts>>,
     checks: tokio::sync::Semaphore,
     last_seen: Mutex<LastSeen>,
+    /// Hash of the code that lets somebody create the first account.
+    setup_code: Mutex<Option<blake3::Hash>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -176,6 +186,7 @@ impl Auth {
             attempts: Mutex::default(),
             checks: tokio::sync::Semaphore::new(PARALLEL_CHECKS),
             last_seen: Mutex::new(LastSeen { times, written: None }),
+            setup_code: Mutex::default(),
         }
     }
 
@@ -184,6 +195,28 @@ impl Auth {
         self.allow_anonymous
             && self.full_access.is_empty()
             && self.credentials.current().is_ok_and(|credentials| credentials.is_empty())
+    }
+
+    /// Lets the first account be created from the web page by whoever knows the
+    /// returned code. Without one, the first stranger to find a new server
+    /// could make it theirs.
+    pub fn offer_setup(&self) -> std::io::Result<String> {
+        let mut code = generate_token()?;
+        // 64 bits: plenty when attempts are limited, and possible to type.
+        code.truncate(16);
+        *locked(&self.setup_code) = Some(blake3::hash(code.as_bytes()));
+        Ok(code)
+    }
+
+    /// Checks a setup code, within the limit on attempts.
+    pub fn check_setup_code(&self, address: IpAddr, code: &str) -> Result<(), SignInError> {
+        self.count_attempt(address, Instant::now())?;
+        let given = blake3::hash(code.trim().as_bytes());
+        if *locked(&self.setup_code) != Some(given) {
+            return Err(SignInError::WrongPassword);
+        }
+        locked(&self.attempts).remove(&attempt_key(address));
+        Ok(())
     }
 
     /// Works out who sent a request.
@@ -202,11 +235,11 @@ impl Auth {
             return self.check_token(token);
         }
         let session = session_cookie(headers).ok_or(Refusal::Unauthenticated)?;
-        let user = self.check_session(session)?;
+        let principal = self.check_session(session)?;
         if !matches!(*method, Method::GET | Method::HEAD) && !headers.contains_key(CSRF_HEADER) {
             return Err(Refusal::Forged);
         }
-        Ok(Principal::User(user))
+        Ok(principal)
     }
 
     fn check_token(self: &Arc<Self>, token: &str) -> Result<Principal, Refusal> {
@@ -225,21 +258,21 @@ impl Auth {
         Ok(Principal::Client { name: client.name.clone(), repo: client.repo.clone() })
     }
 
-    fn check_session(&self, token: &str) -> Result<String, Refusal> {
+    fn check_session(&self, token: &str) -> Result<Principal, Refusal> {
         let credentials = self.credentials.current().map_err(unavailable)?;
         let now = Instant::now();
         let key = hash_token(token);
         let mut sessions = locked(&self.sessions);
         let session = sessions.get_mut(&key).ok_or(Refusal::Unauthenticated)?;
-        let unchanged = credentials
+        let user = credentials
             .user(&session.user)
-            .is_some_and(|user| user.password_hash == session.password_hash);
-        if !unchanged || !session.is_live(now) {
+            .filter(|user| user.password_hash == session.password_hash && session.is_live(now));
+        let Some(user) = user else {
             sessions.remove(&key);
             return Err(Refusal::Unauthenticated);
-        }
+        };
         session.used = now;
-        Ok(session.user.clone())
+        Ok(Principal::User { name: user.name.clone(), admin: user.admin })
     }
 
     /// Checks a name and password, and starts a session. Returns its token.
@@ -249,6 +282,17 @@ impl Auth {
         name: &str,
         password: String,
     ) -> Result<(String, Principal), SignInError> {
+        let user = self.check_password(address, name, password).await?;
+        self.start_session(user)
+    }
+
+    /// Checks a name and password, within the limit on attempts.
+    pub async fn check_password(
+        self: &Arc<Self>,
+        address: IpAddr,
+        name: &str,
+        password: String,
+    ) -> Result<User, SignInError> {
         // Counted before checking, so that parallel guesses all count.
         self.count_attempt(address, Instant::now())?;
 
@@ -263,11 +307,13 @@ impl Auth {
         .map_err(|_| SignInError::Unavailable)?;
         drop(permit);
 
-        let Some(user) = user.filter(|_| correct) else {
-            return Err(SignInError::WrongPassword);
-        };
+        let user = user.filter(|_| correct).ok_or(SignInError::WrongPassword)?;
         locked(&self.attempts).remove(&attempt_key(address));
+        Ok(user)
+    }
 
+    /// Starts a session for somebody whose password has just been checked.
+    pub fn start_session(&self, user: User) -> Result<(String, Principal), SignInError> {
         let token = generate_token().map_err(|_| SignInError::Unavailable)?;
         let now = Instant::now();
         let mut sessions = locked(&self.sessions);
@@ -281,7 +327,7 @@ impl Auth {
                 used: now,
             },
         );
-        Ok((token, Principal::User(user.name)))
+        Ok((token, Principal::User { name: user.name, admin: user.admin }))
     }
 
     pub fn sign_out(&self, headers: &HeaderMap) {
@@ -452,10 +498,10 @@ mod tests {
     #[tokio::test]
     async fn sessions_need_the_header_and_end_with_the_password() {
         let (_dir, auth) = auth(&[], false);
-        auth.credentials.add_user("yariv", PASSWORD).unwrap();
+        auth.credentials.add_user("yariv", PASSWORD, true).unwrap();
         let home = "127.0.0.1".parse().unwrap();
         let (token, user) = auth.sign_in(home, "Yariv", PASSWORD.into()).await.unwrap();
-        assert_eq!(user, Principal::User("yariv".into()));
+        assert_eq!(user, Principal::User { name: "yariv".into(), admin: true });
 
         let cookie = format!("theme=dark; {SESSION_COOKIE}={token}");
         let bare = headers(&[("cookie", &cookie)]);
@@ -473,7 +519,7 @@ mod tests {
     #[tokio::test]
     async fn guessing_is_cut_short_per_address() {
         let (_dir, auth) = auth(&[], false);
-        auth.credentials.add_user("yariv", PASSWORD).unwrap();
+        auth.credentials.add_user("yariv", PASSWORD, true).unwrap();
         let attacker: IpAddr = "2001:db8::1".parse().unwrap();
         for _ in 0..MAX_ATTEMPTS {
             let result = auth.sign_in(attacker, "yariv", "a wrong guess".into()).await;

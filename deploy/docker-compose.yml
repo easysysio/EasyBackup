@@ -1,9 +1,9 @@
 # Minimal deployment: one server, one volume.
 #
-#   docker compose run --rm easybackup user add <name>   # your account
 #   docker compose up -d
+#   docker compose logs easybackup   # has a link for creating the first account
 #
-# Then sign in at https://localhost:8787 and add your machines under Clients.
+# Then add your machines under Clients.
 #
 # The server generates its own certificate in the volume. To see its fingerprint:
 #

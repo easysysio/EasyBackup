@@ -70,6 +70,7 @@ h2 {
 
 .topbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
@@ -91,6 +92,7 @@ h2 {
 
 .topbar-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem;
   font-size: 0.85rem;
@@ -136,6 +138,7 @@ main {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.25rem;
   margin-bottom: 1rem;
 }
@@ -351,6 +354,15 @@ dialog {
   color: var(--text);
   max-width: min(30rem, 90vw);
   padding: 1.25rem;
+}
+
+#password-form {
+  display: grid;
+  gap: 0.9rem;
+}
+
+.form-row label.inline {
+  padding-bottom: 0.6rem;
 }
 
 #token-dialog {

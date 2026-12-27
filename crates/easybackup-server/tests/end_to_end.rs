@@ -737,7 +737,7 @@ fn a_client_sees_nothing_of_other_repositories() {
 #[test]
 fn a_person_signs_in_and_manages_clients() {
     let server = TestServer::start();
-    server.auth.credentials.add_user("yariv", "correct horse battery").unwrap();
+    server.auth.credentials.add_user("yariv", "correct horse battery", true).unwrap();
     let url = |path: &str| format!("http://{}{path}", server.address);
     let agent: ureq::Agent =
         ureq::Agent::config_builder().http_status_as_error(false).build().into();
@@ -783,4 +783,140 @@ fn a_person_signs_in_and_manages_clients() {
     assert_eq!(signed_out.status(), 204);
     let after = agent.get(url("/v1/clients")).header("Cookie", cookie).call().unwrap();
     assert_eq!(after.status(), 401, "the session is gone on the server, not just the cookie");
+}
+
+#[test]
+fn the_administrator_adds_people_who_cannot_delete() {
+    const FIRST: &str = "correct horse battery";
+    const CHANGED: &str = "a different long password";
+    let server = TestServer::start();
+    server.auth.credentials.add_user("admin", FIRST, true).unwrap();
+    let source = make_source();
+    let id = backup::backup(&server.client(), &options("laptop", source.path()), &mut |_| {})
+        .expect("backup")
+        .summary
+        .id;
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let send = |method: &str, path: &str, credentials: (&str, &str), body: serde_json::Value| {
+        let request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("http://{}{path}", server.address))
+            .header(credentials.0, credentials.1)
+            .header("X-EasyBackup", "web")
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .unwrap();
+        agent.run(request).unwrap()
+    };
+    let none = serde_json::Value::Null;
+    let cookie_of = |response: &ureq::http::Response<ureq::Body>| {
+        let cookie = response.headers()["set-cookie"].to_str().unwrap();
+        cookie.split(';').next().unwrap().to_string()
+    };
+    let sign_in = |name: &str, password: &str| {
+        let body = serde_json::json!({ "username": name, "password": password });
+        let response = send("POST", "/v1/session", ("X-Nothing", ""), body);
+        assert_eq!(response.status(), 200, "{name} should be able to sign in");
+        cookie_of(&response)
+    };
+
+    let admin = sign_in("admin", FIRST);
+    let dana = serde_json::json!({ "name": "dana", "password": FIRST });
+    // A token can do a lot, but not leave an account behind.
+    let bearer = format!("Bearer {TOKEN}");
+    let by_token = send("POST", "/v1/users", ("Authorization", &bearer), dana.clone());
+    assert_eq!(by_token.status(), 403);
+    assert_eq!(send("POST", "/v1/users", ("Cookie", &admin), dana).status(), 201);
+
+    let user = sign_in("dana", FIRST);
+    let snapshot = format!("/v1/repos/laptop/snapshots/{id}");
+    for path in ["/v1/stats", "/v1/repos", "/v1/snapshots", &snapshot] {
+        assert_eq!(send("GET", path, ("Cookie", &user), none.clone()).status(), 200, "{path}");
+    }
+    let mallory = serde_json::json!({ "name": "mallory", "password": FIRST, "admin": true });
+    let reset = serde_json::json!({ "password": CHANGED });
+    for (method, path, body) in [
+        ("DELETE", snapshot.as_str(), &none),
+        ("POST", "/v1/maintenance/gc", &none),
+        ("GET", "/v1/clients", &none),
+        ("POST", "/v1/clients", &serde_json::json!({ "name": "web1" })),
+        ("GET", "/v1/users", &none),
+        ("POST", "/v1/users", &mallory),
+        ("DELETE", "/v1/users/admin", &none),
+        ("PUT", "/v1/users/admin/password", &reset),
+    ] {
+        let response = send(method, path, ("Cookie", &user), body.clone());
+        assert_eq!(response.status(), 403, "{method} {path}");
+    }
+
+    // Changing one's own password takes the old one, and ends other sessions.
+    let elsewhere = sign_in("dana", FIRST);
+    let change = |current: &str| {
+        let body = serde_json::json!({ "current": current, "password": CHANGED });
+        send("POST", "/v1/session/password", ("Cookie", &user), body)
+    };
+    assert_eq!(change("not my password").status(), 403);
+    let changed = change(FIRST);
+    assert_eq!(changed.status(), 200);
+    let user = cookie_of(&changed);
+    assert_eq!(send("GET", "/v1/repos", ("Cookie", &user), none.clone()).status(), 200);
+    assert_eq!(send("GET", "/v1/repos", ("Cookie", &elsewhere), none.clone()).status(), 401);
+
+    let own = send("PUT", "/v1/users/admin/password", ("Cookie", &admin), reset);
+    assert_eq!(own.status(), 400, "an unattended session must not be enough");
+    let last = send("DELETE", "/v1/users/admin", ("Cookie", &admin), none.clone());
+    assert_eq!(last.status(), 400, "somebody has to be able to manage the server");
+    let removed = send("DELETE", "/v1/users/dana", ("Cookie", &admin), none.clone());
+    assert_eq!(removed.status(), 204);
+    assert_eq!(send("GET", "/v1/repos", ("Cookie", &user), none).status(), 401);
+}
+
+#[test]
+fn the_first_account_is_created_in_the_browser_with_the_setup_code() {
+    const PASSWORD: &str = "correct horse battery";
+    let server = TestServer::start();
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let set_up = |code: &str, password: &str| {
+        agent
+            .post(format!("http://{}/v1/setup", server.address))
+            .send_json(serde_json::json!({
+                "code": code, "username": "admin", "password": password
+            }))
+            .unwrap()
+    };
+
+    // Nothing was offered yet, so no code works, not even an empty one.
+    assert_eq!(set_up("", PASSWORD).status(), 403);
+    let code = server.auth.offer_setup().unwrap();
+    assert_eq!(set_up("0123456789abcdef", PASSWORD).status(), 403);
+    assert_eq!(set_up(&code, "short").status(), 400);
+    assert!(server.auth.credentials.current().unwrap().users.is_empty());
+
+    let created = set_up(&code, PASSWORD);
+    assert_eq!(created.status(), 200);
+    let cookie = created.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+    let users = agent
+        .get(format!("http://{}/v1/users", server.address))
+        .header("Cookie", cookie)
+        .call()
+        .unwrap();
+    assert_eq!(users.status(), 200, "signed in, as an administrator");
+
+    // The code is of no use to anybody afterwards.
+    assert_eq!(set_up(&code, "another long password").status(), 409);
+    assert_eq!(server.auth.credentials.current().unwrap().users.len(), 1);
+}
+
+#[test]
+fn setup_codes_cannot_be_guessed_without_limit() {
+    let server = TestServer::start();
+    let code = server.auth.offer_setup().unwrap();
+    let home = "127.0.0.1".parse().unwrap();
+    for _ in 0..10 {
+        assert!(server.auth.check_setup_code(home, "0123456789abcdef").is_err());
+    }
+    assert!(server.auth.check_setup_code(home, &code).is_err());
+    assert!(server.auth.check_setup_code("192.0.2.1".parse().unwrap(), &code).is_ok());
 }

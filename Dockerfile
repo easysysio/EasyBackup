@@ -27,6 +27,6 @@ EXPOSE 8787
 ENV EASYBACKUP_DATA=/data \
     EASYBACKUP_LISTEN=0.0.0.0:8787
 
-# Before the first start, create an account in the same volume:
-#   docker run --rm -it -v easybackup-data:/data easybackup-server user add <name>
+# The first start prints a link for creating the administrator account; see
+# `docker logs`.
 ENTRYPOINT ["easybackup-server"]

@@ -5,6 +5,7 @@
 //! GET    /v1/whoami                        who the presented credentials belong to
 //! POST   /v1/session                       sign in with a password, get a cookie
 //! DELETE /v1/session                       sign out
+//! POST   /v1/setup                         create the first account, with the setup code
 //! GET    /v1/repos                         repositories known to the server
 //! POST   /v1/repos/{repo}/chunks/missing   which of these chunks must be uploaded
 //! PUT    /v1/chunks/{hash}                 upload one chunk (body = raw bytes)
@@ -14,8 +15,13 @@
 //! GET    /v1/repos/{repo}/snapshots        list snapshots in one repository
 //! GET    /v1/repos/{repo}/snapshots/{id}   fetch a full manifest
 //! DELETE /v1/repos/{repo}/snapshots/{id}   forget a snapshot (administrators)
-//! GET    /v1/stats                         storage totals (administrators)
+//! GET    /v1/stats                         storage totals (not for clients)
 //! POST   /v1/maintenance/gc                delete unused chunks (administrators)
+//! POST   /v1/session/password              change your own password
+//! GET    /v1/users                         list accounts (signed-in administrators)
+//! POST   /v1/users                         add an account (signed-in administrators)
+//! DELETE /v1/users/{name}                  remove an account (signed-in administrators)
+//! PUT    /v1/users/{name}/password         reset a password (signed-in administrators)
 //! GET    /v1/clients                       list clients (administrators)
 //! POST   /v1/clients                       add a client (administrators)
 //! DELETE /v1/clients/{name}                revoke a client (administrators)
@@ -69,6 +75,44 @@ pub struct Identity {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SignInRequest {
     pub username: String,
+    pub password: String,
+}
+
+/// Creates the first account, on a server that has none.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SetupRequest {
+    /// Printed by the server when it starts, so only whoever runs it can do this.
+    pub code: String,
+    pub username: String,
+    pub password: String,
+}
+
+/// A person's account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserInfo {
+    pub name: String,
+    pub admin: bool,
+    pub created_at: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct NewUserRequest {
+    pub name: String,
+    pub password: String,
+    #[serde(default)]
+    pub admin: bool,
+}
+
+/// An administrator giving somebody a new password.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SetPasswordRequest {
+    pub password: String,
+}
+
+/// Somebody changing their own password.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current: String,
     pub password: String,
 }
 

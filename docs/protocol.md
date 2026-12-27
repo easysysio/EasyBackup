@@ -9,7 +9,7 @@ without thinking hard.
 
 ## Authentication
 
-Every endpoint except `GET /v1/info` and `/v1/session` requires credentials,
+Every endpoint except `GET /v1/info`, `/v1/session` and `/v1/setup` requires credentials,
 unless the server was deliberately started without any. Machines send a token:
 
 ```
@@ -25,6 +25,10 @@ Browsers `POST /v1/session` with `{"username": "…", "password": "…"}` and ge
 `HttpOnly` cookie. Requests other than `GET` that rely on the cookie must also
 carry an `X-EasyBackup` header with any value, which other web sites cannot add.
 `DELETE /v1/session` signs out. Too many failed attempts answer `429`.
+
+People are administrators or ordinary users, who may only `GET`, and not
+`/v1/clients` or `/v1/users`. Accounts are managed by administrators signed in
+with a password; a full-access token is refused there.
 
 `GET /v1/whoami` tells a caller what it is: `{"kind": "client", "name": "laptop",
 "repo": "laptop", "admin": false}`; `kind` is `client`, `user`, `token` or
@@ -56,10 +60,16 @@ whatever name it carries, and refuse any other.
 | `GET` | `/v1/whoami` | — | `Identity` |
 | `POST` | `/v1/session` | name and password | `Identity`, and a cookie; unauthenticated |
 | `DELETE` | `/v1/session` | — | `204` |
+| `POST` | `/v1/setup` | `{"code": "…", "username": "…", "password": "…"}` | `Identity`, and a cookie; creates the first account with the code the server printed; `409` once there is one; not with `--no-web` |
+| `POST` | `/v1/session/password` | `{"current": "…", "password": "…"}` | `Identity`, and a new cookie; ends the caller's other sessions |
+| `GET` | `/v1/users` | — | `UserInfo[]`; signed-in administrators |
+| `POST` | `/v1/users` | `{"name": "…", "password": "…", "admin": false}` | `201` `UserInfo`; signed-in administrators |
+| `DELETE` | `/v1/users/{name}` | — | `204`; signed-in administrators |
+| `PUT` | `/v1/users/{name}/password` | `{"password": "…"}` | `204`; signed-in administrators, for others |
 | `GET` | `/v1/clients` | — | `ClientInfo[]`; administrators |
 | `POST` | `/v1/clients` | `{"name": "…", "repo": "…"}` | `201` with the token, shown only here; administrators |
 | `DELETE` | `/v1/clients/{name}` | — | `204`; administrators |
-| `GET` | `/v1/stats` | — | `ServerStats`; administrators |
+| `GET` | `/v1/stats` | — | `ServerStats`; not for client tokens |
 | `POST` | `/v1/repos/{repo}/chunks/missing` | `{"hashes": [...]}` | `{"missing": [...]}` |
 | `PUT` | `/v1/chunks/{hash}` | raw chunk bytes | `201` stored, `200` already present |
 | `GET` | `/v1/chunks/{hash}` | — | raw chunk bytes |

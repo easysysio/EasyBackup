@@ -38,13 +38,21 @@ pub enum CredentialError {
 
 type Result<T> = std::result::Result<T, CredentialError>;
 
-/// A person. Every user is an administrator.
+/// A person.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub name: String,
     /// Argon2id, in the standard `$argon2id$...` form that includes the salt.
     pub password_hash: String,
+    /// Administrators delete, and manage accounts and clients. Others look
+    /// around and download. Accounts from before the distinction could do it all.
+    #[serde(default = "yes")]
+    pub admin: bool,
     pub created_at: String,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A machine that stores backups in one repository.
@@ -166,19 +174,42 @@ impl CredentialStore {
         Ok(result)
     }
 
-    pub fn add_user(&self, name: &str, password: &str) -> Result<()> {
+    /// Adds an account. The first one is always an administrator, since nobody
+    /// else could manage the server. Returns the account as created.
+    pub fn add_user(&self, name: &str, password: &str, admin: bool) -> Result<User> {
+        self.insert_user(name, password, admin, false)
+    }
+
+    /// Adds the first account, an administrator; fails if there already is one.
+    pub fn add_first_user(&self, name: &str, password: &str) -> Result<User> {
+        self.insert_user(name, password, true, true)
+    }
+
+    fn insert_user(
+        &self,
+        name: &str,
+        password: &str,
+        admin: bool,
+        only_as_first: bool,
+    ) -> Result<User> {
         validate_name("user name", name)?;
         let password_hash = hash_password(password)?;
         self.update(|credentials| {
+            // Checked under the lock, so that only one of two attempts succeeds.
+            if only_as_first && !credentials.users.is_empty() {
+                return Err(CredentialError::Exists("an account".into()));
+            }
             if credentials.user(name).is_some() {
                 return Err(CredentialError::Exists(format!("user `{name}`")));
             }
-            credentials.users.push(User {
+            let user = User {
                 name: name.to_string(),
                 password_hash,
+                admin: admin || credentials.users.is_empty(),
                 created_at: easybackup_core::util::now_rfc3339(),
-            });
-            Ok(())
+            };
+            credentials.users.push(user.clone());
+            Ok(user)
         })
     }
 
@@ -197,10 +228,14 @@ impl CredentialStore {
 
     pub fn remove_user(&self, name: &str) -> Result<()> {
         self.update(|credentials| {
-            let before = credentials.users.len();
-            credentials.users.retain(|user| !user.name.eq_ignore_ascii_case(name));
-            if credentials.users.len() == before {
+            if credentials.user(name).is_none() {
                 return Err(CredentialError::NotFound(format!("user `{name}`")));
+            }
+            credentials.users.retain(|user| !user.name.eq_ignore_ascii_case(name));
+            if !credentials.users.iter().any(|user| user.admin) {
+                return Err(CredentialError::Invalid(format!(
+                    "`{name}` is the only administrator; add another one first"
+                )));
             }
             Ok(())
         })
@@ -324,9 +359,9 @@ mod tests {
     fn passwords_are_checked_and_never_stored() {
         let dir = tempfile::tempdir().unwrap();
         let store = CredentialStore::new(dir.path());
-        store.add_user("yariv", PASSWORD).unwrap();
-        assert!(matches!(store.add_user("Yariv", PASSWORD), Err(CredentialError::Exists(_))));
-        assert!(matches!(store.add_user("other", "short"), Err(CredentialError::Invalid(_))));
+        store.add_user("yariv", PASSWORD, true).unwrap();
+        assert!(matches!(store.add_user("Yariv", PASSWORD, true), Err(CredentialError::Exists(_))));
+        assert!(matches!(store.add_user("other", "short", true), Err(CredentialError::Invalid(_))));
 
         let credentials = store.current().unwrap();
         let user = credentials.user("YARIV");
@@ -343,6 +378,25 @@ mod tests {
             let mode = std::fs::metadata(store.path()).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn there_is_always_an_administrator() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(dir.path());
+        assert!(store.add_user("admin", PASSWORD, false).unwrap().admin, "the first one is");
+        assert!(!store.add_user("dana", PASSWORD, false).unwrap().admin);
+        assert!(matches!(store.remove_user("admin"), Err(CredentialError::Invalid(_))));
+        assert_eq!(store.current().unwrap().users.len(), 2);
+
+        store.add_user("second", PASSWORD, true).unwrap();
+        store.remove_user("admin").unwrap();
+    }
+
+    #[test]
+    fn accounts_from_before_roles_stay_administrators() {
+        let old = r#"{"users":[{"name":"yariv","password_hash":"x","created_at":"y"}]}"#;
+        assert!(serde_json::from_str::<Credentials>(old).unwrap().users[0].admin);
     }
 
     #[test]
