@@ -2,8 +2,8 @@
 #
 #   useradd --system --home /var/lib/easybackup --create-home easybackup
 #   install -m 0755 easybackup-server /usr/local/bin/
+#   easybackup-server --data /var/lib/easybackup user add admin   # asks for a password
 #   systemctl enable --now easybackup-server
-#   journalctl -u easybackup-server | grep setup=        # link to create the first account
 #   journalctl -u easybackup-server | grep fingerprint   # clients ask for this
 [Unit]
 Description=EasyBackup storage server

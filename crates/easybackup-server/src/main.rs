@@ -173,11 +173,7 @@ async fn main() -> Result<()> {
         );
     }
     // First run: the web page asks for the administrator's name and password.
-    let setup_code = if credentials.users.is_empty() && !args.no_web && !args.allow_anonymous {
-        Some(auth.offer_setup().context("could not generate a setup code")?)
-    } else {
-        None
-    };
+    let needs_setup = !args.no_web && auth.needs_setup();
     if !tokens.is_empty() {
         tracing::warn!(
             "{} full-access token(s) configured: any machine holding one can delete every backup",
@@ -227,8 +223,8 @@ async fn main() -> Result<()> {
         None => {}
     }
 
-    if let Some(code) = &setup_code {
-        print_setup_link(code, bound, tls.is_some(), tls.is_some() && args.tls_cert.is_none());
+    if needs_setup {
+        print_welcome(bound, tls.is_some(), tls.is_some() && args.tls_cert.is_none());
     }
 
     serve(listener, app, tls.as_ref(), shutdown_signal())
@@ -296,13 +292,13 @@ fn manage(args: &Args, command: &Command) -> Result<()> {
 
 /// Tells whoever started the server how to create the first account. Printed
 /// rather than logged, so that no log filter can hide it.
-fn print_setup_link(code: &str, bound: SocketAddr, secure: bool, own_certificate: bool) {
+fn print_welcome(bound: SocketAddr, secure: bool, own_certificate: bool) {
     let scheme = if secure { "https" } else { "http" };
     let everywhere = bound.ip().is_unspecified();
     let host = if everywhere { format!("localhost:{}", bound.port()) } else { bound.to_string() };
     eprintln!(
         "\nThis server has no accounts yet. Create the administrator account in a browser:\n\n    \
-         {scheme}://{host}/#setup={code}\n"
+         {scheme}://{host}/\n"
     );
     if everywhere {
         eprintln!("From another computer, put this one's name or address in place of `localhost`.");
@@ -313,7 +309,9 @@ fn print_setup_link(code: &str, bound: SocketAddr, secure: bool, own_certificate
              its own."
         );
     }
-    eprintln!("Keep the link to yourself: it works until the account exists.\n");
+    eprintln!(
+        "Do it now: until then, anybody who can reach this server can create that account.\n"
+    );
 }
 
 fn read_password(from_stdin: bool) -> Result<String> {

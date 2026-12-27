@@ -153,8 +153,6 @@ pub struct Auth {
     attempts: Mutex<HashMap<IpAddr, Attempts>>,
     checks: tokio::sync::Semaphore,
     last_seen: Mutex<LastSeen>,
-    /// Hash of the code that lets somebody create the first account.
-    setup_code: Mutex<Option<blake3::Hash>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -186,7 +184,6 @@ impl Auth {
             attempts: Mutex::default(),
             checks: tokio::sync::Semaphore::new(PARALLEL_CHECKS),
             last_seen: Mutex::new(LastSeen { times, written: None }),
-            setup_code: Mutex::default(),
         }
     }
 
@@ -197,26 +194,13 @@ impl Auth {
             && self.credentials.current().is_ok_and(|credentials| credentials.is_empty())
     }
 
-    /// Lets the first account be created from the web page by whoever knows the
-    /// returned code. Without one, the first stranger to find a new server
-    /// could make it theirs.
-    pub fn offer_setup(&self) -> std::io::Result<String> {
-        let mut code = generate_token()?;
-        // 64 bits: plenty when attempts are limited, and possible to type.
-        code.truncate(16);
-        *locked(&self.setup_code) = Some(blake3::hash(code.as_bytes()));
-        Ok(code)
-    }
-
-    /// Checks a setup code, within the limit on attempts.
-    pub fn check_setup_code(&self, address: IpAddr, code: &str) -> Result<(), SignInError> {
-        self.count_attempt(address, Instant::now())?;
-        let given = blake3::hash(code.trim().as_bytes());
-        if *locked(&self.setup_code) != Some(given) {
-            return Err(SignInError::WrongPassword);
-        }
-        locked(&self.attempts).remove(&attempt_key(address));
-        Ok(())
+    /// True on a new server, where whoever comes first creates the administrator
+    /// account. Once anybody has a user, client or token it is in use, and must
+    /// not be there for the taking.
+    pub fn needs_setup(&self) -> bool {
+        !self.allow_anonymous
+            && self.full_access.is_empty()
+            && self.credentials.current().is_ok_and(|credentials| credentials.is_empty())
     }
 
     /// Works out who sent a request.

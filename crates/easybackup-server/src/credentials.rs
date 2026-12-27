@@ -26,6 +26,8 @@ pub enum CredentialError {
     Invalid(String),
     #[error("{0} already exists")]
     Exists(String),
+    #[error("this server has already been set up")]
+    AlreadySetUp,
     #[error("{0} was not found")]
     NotFound(String),
     #[error("could not use {path}: {source}")]
@@ -180,7 +182,7 @@ impl CredentialStore {
         self.insert_user(name, password, admin, false)
     }
 
-    /// Adds the first account, an administrator; fails if there already is one.
+    /// Adds the first account, an administrator; fails if the server is in use.
     pub fn add_first_user(&self, name: &str, password: &str) -> Result<User> {
         self.insert_user(name, password, true, true)
     }
@@ -196,8 +198,8 @@ impl CredentialStore {
         let password_hash = hash_password(password)?;
         self.update(|credentials| {
             // Checked under the lock, so that only one of two attempts succeeds.
-            if only_as_first && !credentials.users.is_empty() {
-                return Err(CredentialError::Exists("an account".into()));
+            if only_as_first && !credentials.is_empty() {
+                return Err(CredentialError::AlreadySetUp);
             }
             if credentials.user(name).is_some() {
                 return Err(CredentialError::Exists(format!("user `{name}`")));

@@ -27,6 +27,5 @@ EXPOSE 8787
 ENV EASYBACKUP_DATA=/data \
     EASYBACKUP_LISTEN=0.0.0.0:8787
 
-# The first start prints a link for creating the administrator account; see
-# `docker logs`.
+# Open the web page right after the first start to create the administrator account.
 ENTRYPOINT ["easybackup-server"]

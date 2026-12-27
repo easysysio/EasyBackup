@@ -41,9 +41,13 @@ impl TestServer {
     }
 
     fn start_with(serve_web: bool, secure: bool) -> Self {
+        Self::start_with_tokens(serve_web, secure, &[TOKEN])
+    }
+
+    fn start_with_tokens(serve_web: bool, secure: bool, tokens: &[&str]) -> Self {
         let data = tempfile::tempdir().expect("temp dir");
         let tls = secure.then(|| ServerTls::load_or_generate(data.path()).expect("certificate"));
-        let auth = Arc::new(Auth::new(data.path(), [TOKEN.to_string()], false));
+        let auth = Arc::new(Auth::new(data.path(), tokens.iter().map(ToString::to_string), false));
         let store = Store::open(data.path()).expect("open store");
         let state = AppState {
             store: Arc::new(store),
@@ -872,51 +876,56 @@ fn the_administrator_adds_people_who_cannot_delete() {
     assert_eq!(send("GET", "/v1/repos", ("Cookie", &user), none).status(), 401);
 }
 
+/// Asks to create the first account, as the page of a new server does.
+fn set_up(server: &TestServer, name: &str, password: &str) -> ureq::http::Response<ureq::Body> {
+    ureq::post(format!("http://{}/v1/setup", server.address))
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send_json(serde_json::json!({ "username": name, "password": password }))
+        .unwrap()
+}
+
 #[test]
-fn the_first_account_is_created_in_the_browser_with_the_setup_code() {
+fn the_first_visitor_of_a_new_server_creates_the_administrator() {
     const PASSWORD: &str = "correct horse battery";
-    let server = TestServer::start();
-    let agent: ureq::Agent =
-        ureq::Agent::config_builder().http_status_as_error(false).build().into();
-    let set_up = |code: &str, password: &str| {
-        agent
-            .post(format!("http://{}/v1/setup", server.address))
-            .send_json(serde_json::json!({
-                "code": code, "username": "admin", "password": password
-            }))
-            .unwrap()
-    };
+    let server = TestServer::start_with_tokens(true, false, &[]);
+    let info = || server.client_with_token(None).info().unwrap();
+    assert!(info().needs_setup);
+    assert_eq!(server.raw("/v1/repos", None).status(), 401, "nothing else is open");
 
-    // Nothing was offered yet, so no code works, not even an empty one.
-    assert_eq!(set_up("", PASSWORD).status(), 403);
-    let code = server.auth.offer_setup().unwrap();
-    assert_eq!(set_up("0123456789abcdef", PASSWORD).status(), 403);
-    assert_eq!(set_up(&code, "short").status(), 400);
-    assert!(server.auth.credentials.current().unwrap().users.is_empty());
+    assert_eq!(set_up(&server, "admin", "short").status(), 400);
+    assert!(info().needs_setup);
 
-    let created = set_up(&code, PASSWORD);
+    let created = set_up(&server, "admin", PASSWORD);
     assert_eq!(created.status(), 200);
     let cookie = created.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
-    let users = agent
-        .get(format!("http://{}/v1/users", server.address))
+    let users = ureq::get(format!("http://{}/v1/users", server.address))
         .header("Cookie", cookie)
         .call()
         .unwrap();
     assert_eq!(users.status(), 200, "signed in, as an administrator");
 
-    // The code is of no use to anybody afterwards.
-    assert_eq!(set_up(&code, "another long password").status(), 409);
+    assert!(!info().needs_setup);
+    assert_eq!(set_up(&server, "mallory", PASSWORD).status(), 409);
     assert_eq!(server.auth.credentials.current().unwrap().users.len(), 1);
 }
 
 #[test]
-fn setup_codes_cannot_be_guessed_without_limit() {
-    let server = TestServer::start();
-    let code = server.auth.offer_setup().unwrap();
-    let home = "127.0.0.1".parse().unwrap();
-    for _ in 0..10 {
-        assert!(server.auth.check_setup_code(home, "0123456789abcdef").is_err());
+fn a_server_in_use_is_not_there_for_the_taking() {
+    const PASSWORD: &str = "correct horse battery";
+    let with_token = TestServer::start();
+    let with_client = TestServer::start_with_tokens(true, false, &[]);
+    with_client.auth.credentials.add_client("laptop", "laptop").unwrap();
+    let damaged = TestServer::start_with_tokens(true, false, &[]);
+    std::fs::create_dir_all(damaged.auth.credentials.dir()).unwrap();
+    std::fs::write(damaged.auth.credentials.dir().join("credentials.json"), b"{").unwrap();
+    for server in [&with_token, &with_client, &damaged] {
+        assert!(!server.client_with_token(None).info().unwrap().needs_setup);
+        assert_eq!(set_up(server, "mallory", PASSWORD).status(), 409);
     }
-    assert!(server.auth.check_setup_code(home, &code).is_err());
-    assert!(server.auth.check_setup_code("192.0.2.1".parse().unwrap(), &code).is_ok());
+
+    let without_web = TestServer::start_with_tokens(false, false, &[]);
+    assert!(!without_web.client_with_token(None).info().unwrap().needs_setup);
+    assert_eq!(set_up(&without_web, "mallory", PASSWORD).status(), 404);
 }

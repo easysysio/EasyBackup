@@ -29,6 +29,11 @@
     <main id="sign-in" class="centered" hidden>
       <form class="card sign-in-card" id="sign-in-form">
         <h1>Sign in</h1>
+        <p id="no-users" class="muted" hidden>
+          Nobody has an account on this server yet, but machines already use it. Create one
+          on the server itself, with <code>easybackup-server user add admin</code> and the
+          same <code>--data</code> directory it runs with, then reload this page.
+        </p>
         <label class="field">
           Name
           <input id="username" type="text" autocomplete="username" autocapitalize="none" required />
@@ -42,18 +47,13 @@
       </form>
     </main>
 
-    <!-- Shown instead while the server has no accounts at all. -->
+    <!-- Shown instead on a new server, until it has its first account. -->
     <main id="setup" class="centered" hidden>
       <form class="card sign-in-card" id="setup-form">
         <h1>Welcome to EasyBackup</h1>
         <p class="muted">
           Create the administrator account. You can add other people afterwards, under Users.
         </p>
-        <label class="field" id="setup-code-field">
-          Setup code
-          <input id="setup-code" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" required />
-          <span class="muted">The server printed it, with a link to this page, when it started.</span>
-        </label>
         <label class="field">
           Name
           <input id="setup-username" type="text" autocomplete="username" autocapitalize="none" value="admin" required />

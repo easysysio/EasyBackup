@@ -60,7 +60,7 @@ whatever name it carries, and refuse any other.
 | `GET` | `/v1/whoami` | — | `Identity` |
 | `POST` | `/v1/session` | name and password | `Identity`, and a cookie; unauthenticated |
 | `DELETE` | `/v1/session` | — | `204` |
-| `POST` | `/v1/setup` | `{"code": "…", "username": "…", "password": "…"}` | `Identity`, and a cookie; creates the first account with the code the server printed; `409` once there is one; not with `--no-web` |
+| `POST` | `/v1/setup` | name and password | `Identity`, and a cookie; creates the first account, an administrator; unauthenticated, but `409` unless `ServerInfo` says `needs_setup` |
 | `POST` | `/v1/session/password` | `{"current": "…", "password": "…"}` | `Identity`, and a new cookie; ends the caller's other sessions |
 | `GET` | `/v1/users` | — | `UserInfo[]`; signed-in administrators |
 | `POST` | `/v1/users` | `{"name": "…", "password": "…", "admin": false}` | `201` `UserInfo`; signed-in administrators |

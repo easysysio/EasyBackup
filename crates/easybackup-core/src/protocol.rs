@@ -5,7 +5,7 @@
 //! GET    /v1/whoami                        who the presented credentials belong to
 //! POST   /v1/session                       sign in with a password, get a cookie
 //! DELETE /v1/session                       sign out
-//! POST   /v1/setup                         create the first account, with the setup code
+//! POST   /v1/setup                         create the first account, on a new server
 //! GET    /v1/repos                         repositories known to the server
 //! POST   /v1/repos/{repo}/chunks/missing   which of these chunks must be uploaded
 //! PUT    /v1/chunks/{hash}                 upload one chunk (body = raw bytes)
@@ -40,6 +40,10 @@ pub struct ServerInfo {
     /// Whether anybody has an account to sign in to the web interface with.
     #[serde(default)]
     pub has_users: bool,
+    /// Whether this is a new server, whose first visitor creates the
+    /// administrator account.
+    #[serde(default)]
+    pub needs_setup: bool,
     /// Largest chunk the server will accept, in bytes.
     #[serde(default)]
     pub max_chunk_bytes: u64,
@@ -74,15 +78,6 @@ pub struct Identity {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SignInRequest {
-    pub username: String,
-    pub password: String,
-}
-
-/// Creates the first account, on a server that has none.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct SetupRequest {
-    /// Printed by the server when it starts, so only whoever runs it can do this.
-    pub code: String,
     pub username: String,
     pub password: String,
 }

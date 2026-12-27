@@ -58,11 +58,13 @@ cargo build --release
 ./target/release/easybackup-server --data /var/lib/easybackup
 ```
 
-The first time, it prints a link. Open it in a browser to create the
-administrator account, `admin`, and choose its password; then add everybody else
-under **Users**. The link carries a one-time code, so that nobody else who can
-reach the server gets there first. Under systemd it is in
-`journalctl -u easybackup-server`. To create the account without a browser:
+Then open `https://localhost:8787`, or the server's own address from another
+computer. The first time, the page asks you to create the administrator account,
+`admin`, and choose its password; add everybody else afterwards under **Users**.
+
+Do this right away: until the account exists, anybody who can reach the server
+can create it. To have it in place before the server starts, create it on the
+command line instead:
 
 ```bash
 ./target/release/easybackup-server --data /var/lib/easybackup user add admin
@@ -83,14 +85,10 @@ after renewing it. Behind a reverse proxy that adds TLS, use `--no-tls`.
 To run it without any sign-in — only sensible on a trusted network — pass
 `--allow-anonymous`; to serve the API without the web interface, pass `--no-web`.
 
-With Docker instead, where the log has the link:
+With Docker instead:
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d
-```
-
-```bash
-docker compose -f deploy/docker-compose.yml logs easybackup
 ```
 
 ### 2. Add a client

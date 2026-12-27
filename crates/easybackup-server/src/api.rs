@@ -17,7 +17,7 @@ use easybackup_core::manifest::{EntryKind, PROTOCOL_VERSION, Snapshot, SnapshotS
 use easybackup_core::protocol::{
     ChangePasswordRequest, ClientInfo, ErrorBody, GcReport, Identity, MissingChunksRequest,
     MissingChunksResponse, NewClientRequest, NewClientResponse, NewUserRequest, RepoInfo,
-    ServerInfo, ServerStats, SetPasswordRequest, SetupRequest, SignInRequest, UserInfo,
+    ServerInfo, ServerStats, SetPasswordRequest, SignInRequest, UserInfo,
 };
 
 use crate::auth::{Auth, Principal, Refusal, SESSION_COOKIE, SignInError};
@@ -249,6 +249,7 @@ async fn info(State(state): State<AppState>) -> Json<ServerInfo> {
         protocol: PROTOCOL_VERSION,
         auth_required: !state.auth.is_open(),
         has_users: state.auth.credentials.current().is_ok_and(|c| !c.users.is_empty()),
+        needs_setup: state.serve_web && state.auth.needs_setup(),
         max_chunk_bytes: state.max_chunk_bytes as u64,
     })
 }
@@ -272,26 +273,16 @@ async fn sign_in(
     Ok(session_response(&state, &headers, &token, &principal))
 }
 
-/// Creates the first account and signs it in.
+/// Creates the first account of a new server and signs it in.
 async fn set_up(
     State(state): State<AppState>,
     ConnectInfo(address): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(request): Json<SetupRequest>,
+    Json(request): Json<SignInRequest>,
 ) -> Result<Response, ApiError> {
-    if !state.auth.credentials.current()?.users.is_empty() {
-        return Err(CredentialError::Exists("an account".into()).into());
+    if !state.auth.needs_setup() {
+        return Err(CredentialError::AlreadySetUp.into());
     }
-    state.auth.check_setup_code(address.ip(), &request.code).map_err(|error| match error {
-        SignInError::WrongPassword => {
-            tracing::warn!(address = %address.ip(), "wrong setup code");
-            ApiError(
-                StatusCode::FORBIDDEN,
-                "that is not the setup code this server printed when it last started".into(),
-            )
-        }
-        other => sign_in_error(other, address),
-    })?;
     let auth = state.auth.clone();
     let user =
         off_thread(move || auth.credentials.add_first_user(&request.username, &request.password))
@@ -745,7 +736,7 @@ impl From<CredentialError> for ApiError {
     fn from(error: CredentialError) -> Self {
         let status = match &error {
             CredentialError::Invalid(_) => StatusCode::BAD_REQUEST,
-            CredentialError::Exists(_) => StatusCode::CONFLICT,
+            CredentialError::Exists(_) | CredentialError::AlreadySetUp => StatusCode::CONFLICT,
             CredentialError::NotFound(_) => StatusCode::NOT_FOUND,
             CredentialError::Io { .. } => {
                 tracing::error!(%error, "could not change the credentials");

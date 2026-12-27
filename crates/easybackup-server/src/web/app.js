@@ -149,12 +149,13 @@ async function apiJson(path, options) {
 function showSignIn(message) {
   byId("app").hidden = true;
   byId("sign-out").hidden = true;
-  const settingUp = Boolean(state.info) && !state.info.has_users;
+  const settingUp = Boolean(state.info) && state.info.needs_setup;
   byId("sign-in").hidden = settingUp;
   byId("setup").hidden = !settingUp;
   const error = byId(settingUp ? "setup-error" : "sign-in-error");
   error.textContent = message || "";
   error.hidden = !message;
+  byId("no-users").hidden = !state.info || state.info.has_users;
   // Nothing of the last session may stay behind on the page.
   state.who = null;
   state.manifest = null;
@@ -165,23 +166,9 @@ function showSignIn(message) {
   byId("user-form").reset();
   byId("change-password").hidden = true;
   byId("password").value = "";
-  if (settingUp) showSetup();
+  if (settingUp) byId("setup-password").focus();
   else byId(byId("username").value ? "password" : "username").focus();
 }
-
-// The link the server prints carries the setup code after the `#`, which
-// browsers never send anywhere.
-function showSetup() {
-  const linked = location.hash.match(/^#setup=(\w+)$/);
-  if (linked) byId("setup-code").value = linked[1];
-  byId("setup-code-field").hidden = Boolean(linked);
-  byId(linked ? "setup-password" : "setup-code").focus();
-}
-
-// Opening the link in a tab that already shows this page does not reload it.
-window.addEventListener("hashchange", () => {
-  if (!byId("setup").hidden) showSignIn();
-});
 
 byId("setup-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -199,27 +186,21 @@ byId("setup-form").addEventListener("submit", async (event) => {
     state.who = await apiJson("/v1/setup", {
       method: "POST",
       body: JSON.stringify({
-        code: byId("setup-code").value.trim(),
         username: byId("setup-username").value.trim(),
         password: byId("setup-password").value,
       }),
     });
     state.info.has_users = true;
+    state.info.needs_setup = false;
     event.target.reset();
-    history.replaceState(null, "", location.pathname);
     await loadEverything();
     showApp();
   } catch (error) {
     if (error.message === "unauthorized") return;
     // Somebody may have created the account in the meantime.
     state.info = await fetch("/v1/info").then((response) => response.json(), () => state.info);
-    if (state.info.has_users) {
-      showSignIn(error.message);
-    } else {
-      // A link from before a restart carries an old code: let it be corrected.
-      byId("setup-code-field").hidden = false;
-      fail(error.message);
-    }
+    if (state.info.needs_setup) fail(error.message);
+    else showSignIn(error.message);
   } finally {
     button.disabled = false;
   }
