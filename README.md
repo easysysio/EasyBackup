@@ -91,38 +91,79 @@ With Docker instead:
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
-### 2. Add a client
+### 2. Register a client
 
-Sign in to the server's web page, open **Clients**, and add the machine by name.
-You get one command to run on it, which sets the server's address, the
-repository, the certificate to trust and the machine's own token:
+Put the client where root can run it and nobody else can replace it:
 
 ```bash
-easybackup config set --server https://backup.lan:8787 --repo laptop --fingerprint <fingerprint> --token <token>
+sudo mkdir -p /usr/local/bin && sudo install -m 0755 target/release/easybackup /usr/local/bin/
 ```
 
-To do it without a browser, `easybackup-server --data … client add laptop` prints
-a token on the server. Leave out `--fingerprint` to compare certificates by hand
-instead:
+Then, on the machine you want to back up:
 
 ```bash
-easybackup trust
+sudo easybackup register https://backup.lan:8787
 ```
 
-`trust` shows the fingerprint of the certificate the server presents; confirm it
-if it matches the one the server printed. (`trust --fingerprint <fp>` checks it
-for you, for scripted installs.) If the certificate ever changes, clients stop
-and say so rather than carry on.
+It shows the fingerprint of the server's certificate — compare it with the one
+the server printed — and asks for an administrator's name and password. The
+password is used once and not kept: the server hands out a token that is good
+for this machine's repository only, and the client saves it in
+`/etc/easybackup/config.json`, readable by root only. On Windows, use an
+administrator's terminal and no `sudo`; the file is
+`C:\ProgramData\EasyBackup\config.json`.
 
-Settings land in a config file (`easybackup config path` prints where), and the
-token is written with owner-only permissions. `EASYBACKUP_SERVER`,
+The machine and its repository are named after the host; `--name` and `--repo`
+choose something else. For scripted installs there are `--user`,
+`--password-stdin` and `--fingerprint`. In the desktop app, fill in the server's
+address and click **Register…**; it cannot act as root, so it keeps its settings
+in your own account.
+
+From then on every `easybackup` command on the machine uses that file, and needs
+`sudo`. A machine without one uses a file per user (`easybackup config path`
+prints which); `--config` picks another. `EASYBACKUP_SERVER`,
 `EASYBACKUP_TOKEN`, `EASYBACKUP_FINGERPRINT` and `EASYBACKUP_REPO` override the
 file, and the `--server`, `--token` and `--repo` flags override both.
 
-### 3. Back up
+To hand out a token without typing a password on the machine, add it under
+**Clients** on the web page, or with `easybackup-server --data … client add
+laptop`, and store the token with `easybackup config set`.
+
+If the server's certificate ever changes, clients stop and say so rather than
+carry on. `easybackup trust` accepts the new one.
+
+### 3. Choose what to back up
+
+Each directory is a job, which runs on a schedule or only when you start it:
 
 ```bash
-easybackup backup ~/Documents --exclude '*.tmp' --tag daily
+sudo easybackup job add documents /home/me/Documents --schedule "daily 02:00" --exclude '*.tmp'
+```
+
+```bash
+sudo easybackup job add photos /home/me/Photos --schedule manual
+```
+
+### 4. Start it
+
+By hand — one job, or without a name all of them:
+
+```bash
+sudo easybackup job run documents
+```
+
+On schedule, by installing the agent:
+
+```bash
+sudo easybackup agent install
+```
+
+`sudo easybackup job list` shows when each job last ran and runs next. See
+[Scheduled backups](#scheduled-backups) for the details. To back something up
+once without making it a job:
+
+```bash
+sudo easybackup backup /etc --tag before-upgrade
 ```
 
 ```
@@ -132,28 +173,12 @@ snapshot 20260826T195933Z-24a77c3262 stored in laptop
   uploaded 118.7 MiB — 4.0 GiB saved (97.2%)
 ```
 
-### 4. Do it on a schedule
-
-Tell each client what to back up and when, then install its agent:
-
-```bash
-easybackup job add documents ~/Documents --schedule "daily 02:00" --exclude '*.tmp'
-easybackup job add projects ~/Projects --schedule "every 6h"
-easybackup agent install
-```
-
-```bash
-easybackup job list
-```
-
-See [Scheduled backups](#scheduled-backups) for the details.
-
 ### 5. Restore
 
 ```bash
-easybackup snapshots
-easybackup ls latest --long
-easybackup restore latest --target ~/restored
+sudo easybackup snapshots
+sudo easybackup ls latest --long
+sudo easybackup restore latest --target ~/restored
 ```
 
 Restore never overwrites an existing file unless you pass `--force`.
@@ -169,26 +194,22 @@ the client's config file, so each machine decides what it backs up:
 | `daily 02:00` | Every day at that local time |
 | `weekdays 18:00` | Monday to Friday |
 | `weekly sun 03:00`, `weekly mon,thu 02:00` | On those days |
+| `manual` | Only when you start it with `job run` |
 
 The **agent** runs them. `easybackup agent install` registers it with systemd,
 launchd or the Windows Task Scheduler, which only keep it running — the schedule
 is the agent's own, so it behaves the same everywhere:
 
-- The first backup starts as soon as the agent sees a new job.
+- The first backup starts as soon as the agent sees a new job, unless it is
+  `manual`.
 - A run missed because the machine was off or asleep happens when it is back.
 - A failed run is retried after 5 minutes, then at growing intervals up to an
   hour. `job list` shows the error.
 - Jobs run one at a time, and changes to the config apply within seconds.
 
-By default the agent runs as you, while you are logged in. To back up a machine
-as root or SYSTEM from boot, use the machine-wide config file by adding
-`--system` to *every* command, from an administrator shell:
-
-```bash
-sudo easybackup --system config set --server https://backup.lan:8787 --repo web1 --fingerprint <fingerprint> --token <token>
-sudo easybackup --system job add etc /etc --schedule "daily 02:00"
-sudo easybackup --system agent install
-```
+With the machine-wide config file in `/etc/easybackup`, the agent runs as root
+(SYSTEM on Windows) from boot. With a user's own config file it runs as that
+user, while they are logged in.
 
 Notes per system:
 
@@ -205,9 +226,11 @@ takes; [deploy/](deploy) has a systemd timer example.
 ## Command line
 
 ```
+easybackup register <server>       Add this machine, with a name and password
 easybackup config set|show|path    Store the server address, token and repository
 easybackup trust                   Check and remember the server's certificate
-easybackup job add|list|set|run    Directories to back up on a schedule
+easybackup job add|list|set        Directories to back up
+easybackup job run [name]          Start one now, or all of them
 easybackup job pause|resume|remove
 easybackup agent install|status    The background agent that runs the jobs
 easybackup agent uninstall|run
@@ -345,6 +368,8 @@ for the endpoints, the manifest schema and what a third-party client has to do.
 - **The server's private key** is in `<data>/tls/`, readable by its owner only.
   Copies of the data directory contain it, so protect them the same way.
 - **Tokens** are random, stored only as hashes, and limited to one repository.
+  Registering a machine sends the password over the same checked connection, and
+  leaves only the token behind.
 - **Shared storage.** Every repository draws on one pool of chunks, which is
   what makes deduplication work across machines. It also means a client that
   knows a chunk's hash can tell whether it is stored, and fetch it. Knowing the

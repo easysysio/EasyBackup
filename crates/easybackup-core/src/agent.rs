@@ -22,6 +22,7 @@ use crate::backup::{self, BackupOptions, BackupOutcome, Progress};
 use crate::config::{BackupJob, ClientConfig};
 use crate::error::{Error, IoContext, Result};
 use crate::pattern::PatternSet;
+use crate::schedule::Schedule;
 use crate::util::format_bytes;
 
 /// How often the agent looks at the clock and the config file.
@@ -109,10 +110,10 @@ impl State {
     }
 }
 
-/// When the agent will next run `job`: `None` if it is paused, and a time that
-/// is not after `now` if it is due.
+/// When the agent will next run `job`: `None` if it is paused or only started
+/// by hand, and a time that is not after `now` if it is due.
 pub fn next_run(job: &BackupJob, status: &JobStatus, now: &Zoned) -> Result<Option<Zoned>> {
-    if job.paused {
+    if job.paused || job.schedule == Schedule::Manual {
         return Ok(None);
     }
     // Never run, or run "in the future" because the clock was wrong: now is best.
@@ -120,7 +121,7 @@ pub fn next_run(job: &BackupJob, status: &JobStatus, now: &Zoned) -> Result<Opti
         return Ok(Some(now.clone()));
     };
     let last = last.to_zoned(now.time_zone().clone());
-    let scheduled = job.schedule.next_after(&last)?;
+    let Some(scheduled) = job.schedule.next_after(&last)? else { return Ok(None) };
     if status.failures == 0 {
         return Ok(Some(scheduled));
     }
@@ -131,6 +132,16 @@ pub fn next_run(job: &BackupJob, status: &JobStatus, now: &Zoned) -> Result<Opti
         .checked_add(SignedDuration::from_mins(delay))
         .map_err(|e| Error::other(format!("could not schedule a retry: {e}")))?;
     Ok(Some(scheduled.min(retry)))
+}
+
+/// [`next_run`] for people to read.
+pub fn describe_next_run(job: &BackupJob, status: &JobStatus, now: &Zoned) -> Result<String> {
+    Ok(match next_run(job, status, now)? {
+        None if job.paused => "paused".into(),
+        None => "when started".into(),
+        Some(at) if at <= *now => "now".into(),
+        Some(at) => at.strftime("%Y-%m-%d %H:%M").to_string(),
+    })
 }
 
 /// Runs one job now and records how it went.
@@ -383,6 +394,12 @@ mod tests {
         let now = at("2026-12-26T10:00");
         let paused = BackupJob { paused: true, ..job("every 1m") };
         assert_eq!(next_run(&paused, &JobStatus::default(), &now).unwrap(), None);
+        // Neither do manual ones, not even to retry a failure.
+        for status in [JobStatus::default(), ran("2026-12-01T10:00", 2)] {
+            assert_eq!(next_run(&job("manual"), &status, &now).unwrap(), None);
+            let next = describe_next_run(&job("manual"), &status, &now).unwrap();
+            assert_eq!(next, "when started");
+        }
         let status = ran("2099-01-01T00:00", 0);
         assert_eq!(next_run(&job("daily 02:00"), &status, &now).unwrap(), Some(now));
     }

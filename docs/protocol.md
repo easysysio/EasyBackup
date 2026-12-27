@@ -9,7 +9,7 @@ without thinking hard.
 
 ## Authentication
 
-Every endpoint except `GET /v1/info`, `/v1/session` and `/v1/setup` requires credentials,
+Every endpoint except `GET /v1/info`, `/v1/session`, `/v1/setup` and `/v1/register` requires credentials,
 unless the server was deliberately started without any. Machines send a token:
 
 ```
@@ -69,6 +69,7 @@ whatever name it carries, and refuse any other.
 | `GET` | `/v1/clients` | — | `ClientInfo[]`; administrators |
 | `POST` | `/v1/clients` | `{"name": "…", "repo": "…"}` | `201` with the token, shown only here; administrators |
 | `DELETE` | `/v1/clients/{name}` | — | `204`; administrators |
+| `POST` | `/v1/register` | `{"username": "…", "password": "…", "name": "…", "repo": "…"}` | the same as `POST /v1/clients`, on an administrator's password instead of a session |
 | `GET` | `/v1/stats` | — | `ServerStats`; not for client tokens |
 | `POST` | `/v1/repos/{repo}/chunks/missing` | `{"hashes": [...]}` | `{"missing": [...]}` |
 | `PUT` | `/v1/chunks/{hash}` | raw chunk bytes | `201` stored, `200` already present |

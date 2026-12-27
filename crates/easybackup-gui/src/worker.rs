@@ -12,7 +12,9 @@ use easybackup_core::agent::{self, ClientFiles};
 use easybackup_core::backup::{self, BackupOptions, BackupOutcome, Progress};
 use easybackup_core::client::Client;
 use easybackup_core::manifest::{Snapshot, SnapshotSummary};
-use easybackup_core::protocol::{GcReport, Identity, ServerInfo, ServerStats};
+use easybackup_core::protocol::{
+    GcReport, Identity, NewClientResponse, RegisterRequest, ServerInfo, ServerStats,
+};
 use easybackup_core::restore::{self, RestoreOptions, RestoreOutcome, RestoreProgress};
 use easybackup_core::service::{Scope, Service};
 use easybackup_core::tls::Fingerprint;
@@ -38,6 +40,7 @@ pub enum Job {
         id: String,
     },
     CollectGarbage,
+    Register(Box<RegisterRequest>),
     /// Runs a scheduled job from the config file right away.
     RunScheduled {
         files: ClientFiles,
@@ -46,7 +49,9 @@ pub enum Job {
     InstallAgent {
         files: ClientFiles,
     },
-    RemoveAgent,
+    RemoveAgent {
+        files: ClientFiles,
+    },
 }
 
 impl Job {
@@ -59,10 +64,11 @@ impl Job {
             Job::Backup(options) => format!("backing up {}", options.source.display()),
             Job::Restore { options, .. } => format!("restoring into {}", options.target.display()),
             Job::Forget { .. } => "forgetting the snapshot…".into(),
+            Job::Register(request) => format!("registering {}…", request.name),
             Job::CollectGarbage => "collecting garbage…".into(),
             Job::RunScheduled { name, .. } => format!("running {name}…"),
             Job::InstallAgent { .. } => "installing the background agent…".into(),
-            Job::RemoveAgent => "removing the background agent…".into(),
+            Job::RemoveAgent { .. } => "removing the background agent…".into(),
         }
     }
 }
@@ -81,6 +87,7 @@ pub enum Event {
     RestoreFinished(Box<RestoreOutcome>),
     Forgotten(String),
     GarbageCollected(GcReport),
+    Registered(Box<NewClientResponse>),
     /// The agent was installed or removed; carries what to tell the user.
     AgentChanged(String),
     /// The server's certificate has to be confirmed before anything is sent.
@@ -117,7 +124,15 @@ fn execute(job: Job, client: &Client, send: &impl Fn(Event)) -> Result<(), Error
     match job {
         Job::Connect => {
             let info = client.info()?;
-            let identity = client.whoami()?;
+            let identity = match client.whoami() {
+                Err(Error::Server { status: 401, .. }) => {
+                    return Err(Error::other(
+                        "the server does not know this machine: click Register… to add it, or \
+                         again if its token was revoked",
+                    ));
+                }
+                result => result?,
+            };
             let stats = if identity.admin { Some(client.stats()?) } else { None };
             send(Event::Connected(Box::new(info), Box::new(identity), stats));
         }
@@ -161,6 +176,10 @@ fn execute(job: Job, client: &Client, send: &impl Fn(Event)) -> Result<(), Error
             let report = client.collect_garbage()?;
             send(Event::GarbageCollected(report));
         }
+        Job::Register(request) => {
+            let registered = client.register(&request)?;
+            send(Event::Registered(Box::new(registered)));
+        }
         Job::RunScheduled { files, name } => {
             let outcome = agent::run_job(&files, &name, &mut backup_progress(send))?;
             send(Event::BackupFinished(Box::new(outcome)));
@@ -168,11 +187,11 @@ fn execute(job: Job, client: &Client, send: &impl Fn(Event)) -> Result<(), Error
         Job::InstallAgent { files } => {
             // Better to fail here than quietly in the agent's log.
             client.whoami()?;
-            Service::new(&files.config, Scope::User)?.install()?;
+            Service::new(&files.config, Scope::for_config(&files.config))?.install()?;
             send(Event::AgentChanged("the background agent is installed and running".into()));
         }
-        Job::RemoveAgent => {
-            Service::uninstall(Scope::User)?;
+        Job::RemoveAgent { files } => {
+            Service::uninstall(Scope::for_config(&files.config))?;
             send(Event::AgentChanged("the background agent was removed".into()));
         }
     }

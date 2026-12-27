@@ -11,12 +11,12 @@ use easybackup_core::client::Trust;
 use easybackup_core::config::{BackupJob, ClientConfig};
 use easybackup_core::manifest::{EntryKind, Snapshot, SnapshotSummary};
 use easybackup_core::pattern::PatternSet;
-use easybackup_core::protocol::{Identity, ServerInfo, ServerStats};
+use easybackup_core::protocol::{Identity, RegisterRequest, ServerInfo, ServerStats};
 use easybackup_core::restore::RestoreOptions;
 use easybackup_core::schedule::Schedule;
 use easybackup_core::service::{Scope, Service};
 use easybackup_core::tls::Fingerprint;
-use easybackup_core::util::{format_bytes, format_local_time};
+use easybackup_core::util::{format_bytes, format_local_time, machine_name};
 use easybackup_core::{Client, VERSION};
 
 use crate::worker::{self, Event, Job};
@@ -42,6 +42,15 @@ enum Action {
     RemoveJob(String),
 }
 
+/// The window for adding this machine to a server.
+struct Registration {
+    username: String,
+    password: String,
+    name: String,
+    /// Sent, and to be sent again once the server's certificate is confirmed.
+    submitted: bool,
+}
+
 /// One row of the schedule, as last read from disk.
 struct ScheduledJob {
     job: BackupJob,
@@ -62,8 +71,15 @@ struct ScheduleView {
 
 const SCHEDULE_REFRESH: Duration = Duration::from_secs(2);
 
-const SCHEDULE_PRESETS: [&str; 6] =
-    ["hourly", "every 6h", "daily 02:00", "daily 13:00", "weekdays 18:00", "weekly sun 03:00"];
+const SCHEDULE_PRESETS: [&str; 7] = [
+    "manual",
+    "hourly",
+    "every 6h",
+    "daily 02:00",
+    "daily 13:00",
+    "weekdays 18:00",
+    "weekly sun 03:00",
+];
 
 pub struct App {
     // Connection
@@ -86,6 +102,8 @@ pub struct App {
 
     // Schedule
     files: Option<ClientFiles>,
+    /// The machine-wide config file, if there is one this window cannot use.
+    off_limits: Option<PathBuf>,
     schedule: Option<ScheduleView>,
     job_name: String,
     job_path: String,
@@ -109,6 +127,7 @@ pub struct App {
     progress: Option<(String, Option<f32>)>,
     message: Option<(String, bool)>,
     confirmation: Option<Confirmation>,
+    registration: Option<Registration>,
     events: (Sender<Event>, Receiver<Event>),
 }
 
@@ -129,7 +148,10 @@ impl App {
             excludes: config.excludes.join("\n"),
             follow_symlinks: false,
             dry_run: false,
-            files: ClientConfig::path().ok().map(ClientFiles::new),
+            off_limits: ClientConfig::path()
+                .ok()
+                .filter(|path| ClientConfig::usable_path().is_ok_and(|usable| usable != *path)),
+            files: ClientConfig::usable_path().ok().map(ClientFiles::new),
             schedule: None,
             job_name: String::new(),
             job_path: String::new(),
@@ -147,6 +169,7 @@ impl App {
             progress: None,
             message: None,
             confirmation: None,
+            registration: None,
             events: channel(),
         };
         // A configured client can go straight to showing what is on the server.
@@ -304,6 +327,17 @@ impl App {
                     ));
                     self.start(Job::Connect, Some(ctx));
                 }
+                Event::Registered(registered) => {
+                    self.registration = None;
+                    // Next is choosing what to back up.
+                    self.tab = Tab::Schedule;
+                    self.token = registered.token.clone();
+                    self.repo = registered.client.repo.clone();
+                    self.client = None;
+                    if self.save_settings() {
+                        self.start(Job::Connect, Some(ctx));
+                    }
+                }
                 Event::AgentChanged(message) => {
                     self.schedule = None;
                     self.note(message);
@@ -330,6 +364,9 @@ impl App {
                 }
                 Event::Failed(message) => {
                     self.schedule = None;
+                    if let Some(registration) = &mut self.registration {
+                        registration.submitted = false;
+                    }
                     self.fail(message);
                 }
             }
@@ -342,7 +379,7 @@ impl App {
         &mut self,
         change: impl FnOnce(&mut ClientConfig) -> easybackup_core::Result<()>,
     ) -> bool {
-        let result = ClientConfig::path().and_then(|path| {
+        let result = ClientConfig::usable_path().and_then(|path| {
             let mut config = ClientConfig::stored_at(&path)?;
             change(&mut config)?;
             config.save_to(&path)
@@ -357,7 +394,7 @@ impl App {
         }
     }
 
-    fn save_settings(&mut self) {
+    fn save_settings(&mut self) -> bool {
         let server = self.server.trim().to_string();
         let token = (!self.token.trim().is_empty()).then(|| self.token.trim().to_string());
         let repo = self.repo_name();
@@ -374,14 +411,36 @@ impl App {
         if saved {
             self.note("settings saved".into());
         }
+        saved
+    }
+
+    /// Sends the registration form. The answer is an [`Event::Registered`].
+    fn register(&mut self, ctx: &egui::Context) {
+        let Some(form) = &mut self.registration else { return };
+        form.submitted = true;
+        let request = RegisterRequest {
+            username: form.username.trim().into(),
+            password: form.password.clone(),
+            name: form.name.trim().into(),
+            repo: None,
+        };
+        // The address may have been edited since the last connection.
+        self.client = None;
+        self.start(Job::Register(Box::new(request)), Some(ctx));
     }
 
     /// Pins a certificate the user has compared, and tries again.
     fn trust(&mut self, fingerprint: Fingerprint, ctx: &egui::Context) {
         self.fingerprint = Some(fingerprint.to_string());
         self.client = None;
-        self.save_settings();
-        self.start(Job::Connect, Some(ctx));
+        if !self.save_settings() {
+            return;
+        }
+        if self.registration.as_ref().is_some_and(|form| form.submitted) {
+            self.register(ctx);
+        } else {
+            self.start(Job::Connect, Some(ctx));
+        }
     }
 
     fn schedule_view(&mut self) -> Option<&ScheduleView> {
@@ -390,7 +449,7 @@ impl App {
             // Asking the system about services is slow, and only we change that.
             let installed = match &self.schedule {
                 Some(view) => view.agent_installed,
-                None => Service::is_installed(Scope::User),
+                None => Service::is_installed(Scope::for_config(&files.config)),
             };
             self.schedule = Some(read_schedule(files, installed));
         }
@@ -422,12 +481,8 @@ fn read_schedule(files: &ClientFiles, agent_installed: bool) -> ScheduleView {
                 Some(at) => format_local_time(&at.to_string()),
                 None => "never".into(),
             },
-            next: match agent::next_run(&job, &status, &now) {
-                Ok(None) => "paused".into(),
-                Ok(Some(at)) if at <= now => "now".into(),
-                Ok(Some(at)) => at.strftime("%Y-%m-%d %H:%M").to_string(),
-                Err(error) => error.to_string(),
-            },
+            next: agent::describe_next_run(&job, &status, &now)
+                .unwrap_or_else(|error| error.to_string()),
             error: status.last_error,
             job,
         });
@@ -460,6 +515,7 @@ impl eframe::App for App {
             }
         });
 
+        self.registration_window(&ctx);
         self.confirmation_window(&ctx);
     }
 }
@@ -495,6 +551,21 @@ impl App {
                 // Force a fresh client so a changed token takes effect.
                 self.client = None;
                 self.start(Job::Connect, Some(ctx));
+            }
+            let can_register = self.busy.is_none() && !self.server.trim().is_empty();
+            if ui
+                .add_enabled(can_register, egui::Button::new("Register…"))
+                .on_hover_text("Add this machine to the server with your name and password")
+                .on_disabled_hover_text("Fill in the server's address first")
+                .clicked()
+            {
+                self.message = None;
+                self.registration = Some(Registration {
+                    username: String::new(),
+                    password: String::new(),
+                    name: machine_name(),
+                    submitted: false,
+                });
             }
             if ui.button("Save settings").on_hover_text("Writes the config file").clicked() {
                 self.save_settings();
@@ -609,6 +680,13 @@ impl App {
         let mut agent_job = None;
 
         ui.add_space(6.0);
+        if let Some(path) = &self.off_limits {
+            ui.label(format!(
+                "This machine is also set up in {}, which needs an administrator: use \
+                 `sudo easybackup job` for the backups there. The ones below are your own.",
+                path.display()
+            ));
+        }
         let files = self.files.clone();
         let Some((view, files)) = self.schedule_view().zip(files) else {
             ui.label("No config file location is available on this system.");
@@ -631,7 +709,7 @@ impl App {
                 agent_job = Some(Job::InstallAgent { files: files.clone() });
             }
             if view.agent_installed && ui.add_enabled(idle, egui::Button::new("Remove")).clicked() {
-                agent_job = Some(Job::RemoveAgent);
+                agent_job = Some(Job::RemoveAgent { files: files.clone() });
             }
         });
         if let Some(error) = &view.error {
@@ -640,7 +718,7 @@ impl App {
         ui.separator();
 
         if view.jobs.is_empty() {
-            ui.label(egui::RichText::new("No scheduled backups yet. Add a folder below.").weak());
+            ui.label(egui::RichText::new("Nothing is set up yet. Add a folder below.").weak());
         } else {
             egui::ScrollArea::both().max_height(260.0).show(ui, |ui| {
                 egui::Grid::new("jobs").striped(true).num_columns(6).show(ui, |ui| {
@@ -705,8 +783,9 @@ impl App {
         }
         if let Some(job) = agent_job {
             // The agent works from the config file, not from this window.
-            self.save_settings();
-            self.start(job, Some(ctx));
+            if self.save_settings() {
+                self.start(job, Some(ctx));
+            }
         }
     }
 
@@ -779,9 +858,8 @@ impl App {
                 self.fail(format!("{} does not exist", job.path.display()));
                 return;
             }
-            self.save_settings();
             let name = job.name.clone();
-            if self.edit_config(|config| config.add_job(job)) {
+            if self.save_settings() && self.edit_config(|config| config.add_job(job)) {
                 self.note(format!("{name} added"));
                 self.job_name.clear();
                 self.job_path.clear();
@@ -1067,6 +1145,64 @@ impl App {
         let _ = ctx;
     }
 
+    fn registration_window(&mut self, ctx: &egui::Context) {
+        // A question about the certificate comes first.
+        if self.confirmation.is_some() {
+            return;
+        }
+        let idle = self.busy.is_none();
+        let server = self.server.trim().to_string();
+        let Some(form) = &mut self.registration else { return };
+        let (mut submit, mut cancel) = (false, false);
+
+        egui::Window::new("Register this machine")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!("Sign in to {server} as an administrator."));
+                ui.add_space(6.0);
+                egui::Grid::new("registration").num_columns(2).spacing([12.0, 6.0]).show(
+                    ui,
+                    |ui| {
+                        ui.label("User name");
+                        ui.add(egui::TextEdit::singleline(&mut form.username));
+                        ui.end_row();
+                        ui.label("Password");
+                        ui.add(egui::TextEdit::singleline(&mut form.password).password(true));
+                        ui.end_row();
+                        ui.label("This machine's name");
+                        ui.add(egui::TextEdit::singleline(&mut form.name));
+                        ui.end_row();
+                    },
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "The password is not kept; the machine gets its own token.",
+                    )
+                    .weak(),
+                );
+                if let Some((text, true)) = &self.message {
+                    ui.colored_label(ui.visuals().error_fg_color, text);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    cancel = ui.add_enabled(idle, egui::Button::new("Cancel")).clicked();
+                    let ready = idle
+                        && !form.username.trim().is_empty()
+                        && !form.password.is_empty()
+                        && !form.name.trim().is_empty();
+                    submit = ui.add_enabled(ready, egui::Button::new("Register")).clicked();
+                });
+            });
+
+        if cancel {
+            self.registration = None;
+        } else if submit {
+            self.register(ctx);
+        }
+    }
+
     fn confirmation_window(&mut self, ctx: &egui::Context) {
         let Some(confirmation) = self.confirmation.take() else { return };
         let mut decision: Option<bool> = None;
@@ -1098,7 +1234,11 @@ impl App {
                     }
                 }
             },
-            Some(false) => {}
+            Some(false) => {
+                if let Some(registration) = &mut self.registration {
+                    registration.submitted = false;
+                }
+            }
             // Still open: put it back for the next frame.
             None => self.confirmation = Some(confirmation),
         }

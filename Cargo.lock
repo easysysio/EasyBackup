@@ -903,6 +903,7 @@ dependencies = [
  "clap",
  "easybackup-core",
  "jiff",
+ "rpassword",
  "serde_json",
 ]
 

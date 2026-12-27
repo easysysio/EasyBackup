@@ -5,13 +5,18 @@ set -euo pipefail
 
 bin="$PWD/target/debug"
 work="$(mktemp -d)"
-client=("$bin/easybackup")
-# Linux runners have no user session for systemd, so test the system service.
-if [ "$(uname)" = "Linux" ]; then client=(sudo "$bin/easybackup" --system); fi
+# Linux runners have no user session for systemd, so test the system service
+# there, which is what registering uses unless told otherwise.
+if [ "$(uname)" = "Linux" ]; then
+  client=(sudo "$bin/easybackup")
+else
+  client=("$bin/easybackup" --config "$work/client/config.json")
+fi
 
 mkdir "$work/files"
 echo "hello" > "$work/files/hello.txt"
-token="$("$bin/easybackup-server" --data "$work/data" client add ci)"
+password="$(openssl rand -hex 16)"
+"$bin/easybackup-server" --data "$work/data" user add admin --password-stdin <<< "$password"
 fingerprint="$("$bin/easybackup-server" --data "$work/data" --fingerprint)"
 "$bin/easybackup-server" --data "$work/data" --listen 127.0.0.1:18787 &
 server=$!
@@ -24,8 +29,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"${client[@]}" config set --server https://127.0.0.1:18787 --token "$token" --repo ci
-"${client[@]}" trust --fingerprint "$fingerprint"
+# The server may need a moment to start.
+for _ in $(seq 20); do
+  if curl -ks https://127.0.0.1:18787/v1/info > /dev/null; then break; fi
+  sleep 0.5
+done
+"${client[@]}" register https://127.0.0.1:18787 --user admin --password-stdin \
+  --fingerprint "$fingerprint" --name ci <<< "$password"
+if [ "$(uname)" = "Linux" ]; then sudo test -s /etc/easybackup/config.json; fi
+"${client[@]}" job add by-hand "$work/files" --schedule manual
+"${client[@]}" job run by-hand
 "${client[@]}" job add smoke "$work/files" --schedule hourly
 "${client[@]}" agent install
 

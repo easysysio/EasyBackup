@@ -2,6 +2,7 @@
 
 mod format;
 mod jobs;
+mod register;
 
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -59,7 +60,7 @@ struct GlobalArgs {
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// Use the machine-wide config file and service (needs an administrator)
+    /// Use the machine-wide config file even if there is none yet (needs an administrator)
     #[arg(long, global = true, conflicts_with = "config")]
     system: bool,
 
@@ -74,6 +75,8 @@ struct GlobalArgs {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Add this machine to a server, with an administrator's name and password
+    Register(register::RegisterArgs),
     /// Inspect or change the stored settings
     Config {
         #[command(subcommand)]
@@ -240,13 +243,37 @@ fn main() -> ExitCode {
             for cause in error.chain().skip(1) {
                 eprintln!("  caused by: {cause}");
             }
+            if needs_administrator(&cli, &error) {
+                eprintln!(
+                    "This machine's settings are in {}, so this needs {}.",
+                    ClientConfig::system_path().display(),
+                    if cfg!(windows) { "an administrator's terminal" } else { "`sudo`" }
+                );
+            }
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Whether a command failed because the machine-wide config file is off limits.
+fn needs_administrator(cli: &Cli, error: &anyhow::Error) -> bool {
+    let denied = |error: &std::io::Error| error.kind() == std::io::ErrorKind::PermissionDenied;
+    if !error.chain().any(|cause| cause.downcast_ref().is_some_and(denied)) {
+        return false;
+    }
+    let system = ClientConfig::system_path();
+    match &cli.command {
+        Command::Register(_) => cli.global.config.is_none(),
+        _ => {
+            config_path(cli).is_ok_and(|path| path == system)
+                && std::fs::File::open(&system).is_err_and(|error| denied(&error))
         }
     }
 }
 
 fn run(cli: &Cli) -> Result<()> {
     match &cli.command {
+        Command::Register(args) => register::register(cli, args),
         Command::Config { action } => config_command(cli, action),
         Command::Trust { fingerprint } => trust(cli, *fingerprint),
         Command::Job { action } => jobs::job_command(cli, action),
@@ -355,6 +382,17 @@ fn config_command(cli: &Cli, action: &ConfigAction) -> Result<()> {
     Ok(())
 }
 
+/// The fingerprint of the certificate a server presents, if it uses TLS, and
+/// whether a public authority vouches for it. `probe` must not pin one.
+fn probe_certificate(probe: &Client) -> Result<(Option<Fingerprint>, bool)> {
+    let publicly_trusted = match probe.info() {
+        Ok(_) => true,
+        Err(easybackup_core::Error::UntrustedServer { .. }) => false,
+        Err(error) => return Err(error.into()),
+    };
+    Ok((probe.server_fingerprint(), publicly_trusted))
+}
+
 /// Shows the certificate the configured server presents and pins it.
 fn trust(cli: &Cli, expected: Option<Fingerprint>) -> Result<()> {
     let path = config_path(cli)?;
@@ -364,12 +402,8 @@ fn trust(cli: &Cli, expected: Option<Fingerprint>) -> Result<()> {
 
     // No token and no pin: this only looks at what is there.
     let probe = Client::with_trust(&server, None, Trust::default())?;
-    let publicly_trusted = match probe.info() {
-        Ok(_) => true,
-        Err(easybackup_core::Error::UntrustedServer { .. }) => false,
-        Err(error) => return Err(error.into()),
-    };
-    let Some(presented) = probe.server_fingerprint() else {
+    let (presented, publicly_trusted) = probe_certificate(&probe)?;
+    let Some(presented) = presented else {
         bail!("{} does not use TLS, so it has no certificate to trust", probe.base_url());
     };
 

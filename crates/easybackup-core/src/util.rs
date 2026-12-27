@@ -7,6 +7,23 @@ pub fn hostname() -> String {
     gethostname::gethostname().to_string_lossy().into_owned()
 }
 
+/// A name for this machine that the server accepts for a client and for its
+/// repository: the host name, without its domain and unusual characters.
+pub fn machine_name() -> String {
+    client_name_from(&hostname())
+}
+
+fn client_name_from(hostname: &str) -> String {
+    let short = hostname.split('.').next().unwrap_or_default();
+    let name: String = short
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '-' })
+        .take(64)
+        .collect();
+    let name = name.trim_matches('-');
+    if name.is_empty() { "machine".into() } else { name.to_string() }
+}
+
 /// Current time as an RFC 3339 timestamp in UTC.
 pub fn now_rfc3339() -> String {
     jiff::Timestamp::now().to_string()
@@ -98,6 +115,17 @@ pub fn format_unix_time(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_names_become_client_names() {
+        assert_eq!(client_name_from("Yarivs-Mac-mini.local"), "Yarivs-Mac-mini");
+        assert_eq!(client_name_from("web1.example.com"), "web1");
+        assert_eq!(client_name_from("Zoë's PC"), "Zo--s-PC");
+        for odd in ["", ".local", "---", "日本"] {
+            assert_eq!(client_name_from(odd), "machine", "{odd}");
+        }
+        assert!(crate::manifest::validate_repo_name(&client_name_from(&"x".repeat(99))).is_ok());
+    }
 
     #[test]
     fn byte_counts_are_readable() {

@@ -16,7 +16,7 @@ use crate::{Cli, backup_progress, config_path};
 
 #[derive(Debug, Subcommand)]
 pub enum JobAction {
-    /// Back up a directory on a schedule
+    /// Choose a directory to back up, on a schedule or by hand
     Add(JobAddArgs),
     /// List the jobs, when they last ran and when they run next
     List,
@@ -24,8 +24,11 @@ pub enum JobAction {
     Set(JobSetArgs),
     /// Delete a job; the snapshots it made are kept
     Remove { name: String },
-    /// Run a job now, whatever its schedule says
-    Run { name: String },
+    /// Start a backup now, whatever its schedule says
+    Run {
+        /// Which job [default: all that are not paused]
+        name: Option<String>,
+    },
     /// Keep a job but stop running it
     Pause { name: String },
     /// Start running a paused job again
@@ -40,7 +43,8 @@ pub struct JobAddArgs {
     /// File or directory to back up
     path: PathBuf,
 
-    /// `every 6h`, `daily 02:00`, `weekdays 18:00` or `weekly mon,thu 02:00`
+    /// `every 6h`, `daily 02:00`, `weekdays 18:00`, `weekly mon,thu 02:00`, or
+    /// `manual` to only run it by hand
     #[arg(long, short, default_value = "daily 02:00")]
     schedule: Schedule,
 
@@ -104,7 +108,9 @@ pub fn job_command(cli: &Cli, action: &JobAction) -> Result<()> {
             config.add_job(job)?;
             config.save_to(&files.config)?;
             println!("{}: {}, {}", args.name, args.path.display(), args.schedule);
-            if agent::is_running(&files) {
+            if args.schedule == Schedule::Manual {
+                println!("start it with `easybackup job run {}`", args.name);
+            } else if agent::is_running(&files) {
                 println!("the agent will run its first backup within a few seconds");
             } else {
                 println!("the agent is not running; start it with `easybackup agent install`");
@@ -141,7 +147,8 @@ pub fn job_command(cli: &Cli, action: &JobAction) -> Result<()> {
             println!("removed {name}; its snapshots are still on the server");
             Ok(())
         }
-        JobAction::Run { name } => run(cli, &files, name),
+        JobAction::Run { name: Some(name) } => run(cli, &files, name),
+        JobAction::Run { name: None } => run_all(cli, &files),
         JobAction::Pause { name } => {
             edit(&files, name, |job| job.paused = true)?;
             println!("paused {name}");
@@ -193,11 +200,7 @@ fn list(files: &ClientFiles) -> Result<()> {
             }
             (Some(at), None) => format_local_time(&at.to_string()),
         };
-        let next = match agent::next_run(job, &status, &now)? {
-            None => "paused".to_string(),
-            Some(at) if at <= now => "now".to_string(),
-            Some(at) => at.strftime("%Y-%m-%d %H:%M").to_string(),
-        };
+        let next = agent::describe_next_run(job, &status, &now)?;
         rows.push(vec![
             job.name.clone(),
             job.schedule.to_string(),
@@ -210,10 +213,32 @@ fn list(files: &ClientFiles) -> Result<()> {
     for problem in problems {
         eprintln!("\n{problem}");
     }
-    if !agent::is_running(files) {
+    let scheduled = config.jobs.iter().any(|job| job.schedule != Schedule::Manual);
+    if scheduled && !agent::is_running(files) {
         eprintln!(
             "\nthe agent is not running, so nothing runs by itself: `easybackup agent install`"
         );
+    }
+    Ok(())
+}
+
+/// Runs every job that is not paused. One failing does not stop the others.
+fn run_all(cli: &Cli, files: &ClientFiles) -> Result<()> {
+    let config = ClientConfig::load_at(&files.config)?;
+    let jobs: Vec<_> = config.jobs.iter().filter(|job| !job.paused).collect();
+    if jobs.is_empty() {
+        bail!("there is nothing to run — add a job with `easybackup job add <name> <directory>`");
+    }
+    let mut failed = 0;
+    for job in &jobs {
+        println!("{}: {}", job.name, job.path.display());
+        if let Err(error) = run(cli, files, &job.name) {
+            eprintln!("{} failed: {error}", job.name);
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} jobs failed", jobs.len());
     }
     Ok(())
 }
@@ -241,7 +266,7 @@ fn run(cli: &Cli, files: &ClientFiles, name: &str) -> Result<()> {
 
 pub fn agent_command(cli: &Cli, action: &AgentAction) -> Result<()> {
     let files = ClientFiles::new(config_path(cli)?);
-    let scope = if cli.global.system { Scope::System } else { Scope::User };
+    let scope = Scope::for_config(&files.config);
     match action {
         AgentAction::Install => {
             // Surface a missing server or an untrusted certificate while
@@ -261,6 +286,8 @@ pub fn agent_command(cli: &Cli, action: &AgentAction) -> Result<()> {
             service.install()?;
             println!("installed; the agent runs {}", service.program.display());
             println!("config       {}", service.config.display());
+            #[cfg(unix)]
+            warn_if_replaceable(&service);
             if config.jobs.is_empty() {
                 println!("no jobs yet — add one with `easybackup job add <name> <directory>`");
             }
@@ -281,6 +308,8 @@ pub fn agent_command(cli: &Cli, action: &AgentAction) -> Result<()> {
             Ok(())
         }
         AgentAction::Status => {
+            // Without access to the files, everything would look switched off.
+            ClientConfig::stored_at(&files.config)?;
             println!("installed    {}", if Service::is_installed(scope) { "yes" } else { "no" });
             println!("running      {}", if agent::is_running(&files) { "yes" } else { "no" });
             println!("config       {}", files.config.display());
@@ -303,6 +332,22 @@ pub fn agent_command(cli: &Cli, action: &AgentAction) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+/// Root would be running a program that somebody else can swap for another.
+#[cfg(unix)]
+fn warn_if_replaceable(service: &Service) {
+    use std::os::unix::fs::MetadataExt;
+    let owned_by_root = std::fs::metadata(&service.program).is_ok_and(|m| m.uid() == 0);
+    if service.scope == Scope::System && !owned_by_root {
+        eprintln!(
+            "warning: the agent runs as root, but {} belongs to another user, who could replace \
+             it. Better: `sudo install -m 0755 \"{}\" /usr/local/bin/` and install the agent \
+             from there",
+            service.program.display(),
+            service.program.display()
+        );
     }
 }
 

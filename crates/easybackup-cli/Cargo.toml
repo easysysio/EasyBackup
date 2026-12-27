@@ -18,4 +18,5 @@ easybackup-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 jiff.workspace = true
+rpassword = "8"
 serde_json.workspace = true

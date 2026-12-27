@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::{Client, Trust};
 use crate::error::{Error, IoContext, Result};
+use crate::protocol::NewClientResponse;
 use crate::schedule::Schedule;
 
 /// Overrides the config file location entirely.
@@ -141,25 +142,57 @@ impl ClientConfig {
             .path_context("write the config file", path)
     }
 
-    /// The machine-wide config file, used by an agent running as a system
-    /// service. Only an administrator can write it: whoever controls it decides
+    /// Fails if [`ClientConfig::save_to`] would, without changing the file. For
+    /// use before doing something whose result must not be lost.
+    pub fn check_writable(path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).path_context("create the config directory", parent)?;
+        }
+        let probe = path.with_extension("probe");
+        crate::util::write_private(&probe, b"")
+            .and_then(|()| std::fs::remove_file(&probe))
+            .path_context("write next to the config file", path)
+    }
+
+    /// The machine-wide config file, which `easybackup register` writes and an
+    /// agent running as a system service uses. Only an administrator can write it: whoever controls it decides
     /// what a privileged process reads and where that is sent.
     pub fn system_path() -> PathBuf {
         if cfg!(windows) {
             let base = std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into());
             PathBuf::from(base).join("EasyBackup").join("config.json")
-        } else if cfg!(target_os = "macos") {
-            PathBuf::from("/Library/Application Support/EasyBackup/config.json")
         } else {
             PathBuf::from("/etc/easybackup/config.json")
         }
     }
 
-    /// Where the config file lives on this platform.
+    /// The config file to use: the machine's, once it has one, else the user's.
     pub fn path() -> Result<PathBuf> {
         if let Some(explicit) = std::env::var_os(CONFIG_PATH_ENV) {
             return Ok(PathBuf::from(explicit));
         }
+        let system = Self::system_path();
+        // Not being allowed to look means that there is something to see.
+        if !matches!(system.try_exists(), Ok(false)) {
+            return Ok(system);
+        }
+        Self::personal_path()
+    }
+
+    /// [`ClientConfig::path`], for a program that cannot ask for administrator
+    /// rights: the user's own file unless the machine's can be changed.
+    pub fn usable_path() -> Result<PathBuf> {
+        let path = Self::path()?;
+        if path == Self::system_path()
+            && std::fs::File::options().read(true).write(true).open(&path).is_err()
+        {
+            return Self::personal_path();
+        }
+        Ok(path)
+    }
+
+    /// The current user's own config file.
+    pub fn personal_path() -> Result<PathBuf> {
         Ok(config_dir()?.join("config.json"))
     }
 
@@ -182,8 +215,8 @@ impl ClientConfig {
     pub fn client(&self) -> Result<Client> {
         let server = self.server.as_deref().ok_or_else(|| {
             Error::Config(
-                "no server configured — run `easybackup config set --server <url>` or set \
-                 EASYBACKUP_SERVER"
+                "no server configured — run `easybackup register <server>`, or \
+                 `easybackup config set --server <url>`, or set EASYBACKUP_SERVER"
                     .into(),
             )
         })?;
@@ -203,6 +236,12 @@ impl ClientConfig {
             self.fingerprint = None;
         }
         self.server = Some(server.to_string());
+    }
+
+    /// Takes over what the server handed out when this machine was registered.
+    pub fn use_registration(&mut self, registered: &NewClientResponse) {
+        self.token = Some(registered.token.clone());
+        self.repo = Some(registered.client.repo.clone());
     }
 
     pub fn job(&self, name: &str) -> Result<&BackupJob> {
@@ -343,6 +382,17 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn checking_for_write_access_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/config.json");
+        ClientConfig::check_writable(&path).unwrap();
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 0);
+        // A file where the directory should be.
+        std::fs::write(dir.path().join("file"), b"").unwrap();
+        assert!(ClientConfig::check_writable(&dir.path().join("file/config.json")).is_err());
     }
 
     #[test]

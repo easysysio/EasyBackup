@@ -16,8 +16,8 @@ use axum::{Json, Router, middleware};
 use easybackup_core::manifest::{EntryKind, PROTOCOL_VERSION, Snapshot, SnapshotSummary};
 use easybackup_core::protocol::{
     ChangePasswordRequest, ClientInfo, ErrorBody, GcReport, Identity, MissingChunksRequest,
-    MissingChunksResponse, NewClientRequest, NewClientResponse, NewUserRequest, RepoInfo,
-    ServerInfo, ServerStats, SetPasswordRequest, SignInRequest, UserInfo,
+    MissingChunksResponse, NewClientRequest, NewClientResponse, NewUserRequest, RegisterRequest,
+    RepoInfo, ServerInfo, ServerStats, SetPasswordRequest, SignInRequest, UserInfo,
 };
 
 use crate::auth::{Auth, Principal, Refusal, SESSION_COOKIE, SignInError};
@@ -90,6 +90,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/session",
             post(sign_in).delete(sign_out).layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES)),
         )
+        .route("/v1/register", post(register).layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES)))
         .merge(protected);
 
     if state.serve_web {
@@ -449,11 +450,41 @@ async fn add_client(
     State(state): State<AppState>,
     Admin(admin): Admin,
     Json(request): Json<NewClientRequest>,
-) -> Result<(StatusCode, Json<NewClientResponse>), ApiError> {
-    let repo = request.repo.filter(|repo| !repo.is_empty()).unwrap_or(request.name.clone());
+) -> Result<Response, ApiError> {
+    create_client(&state, &admin, request.name, request.repo).await
+}
+
+/// Adds the machine an administrator is sitting at. Their password is used this
+/// once, and what stays on the machine is a token of its own.
+async fn register(
+    State(state): State<AppState>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    Json(request): Json<RegisterRequest>,
+) -> Result<Response, ApiError> {
+    let user = state
+        .auth
+        .check_password(address.ip(), &request.username, request.password)
+        .await
+        .map_err(|error| sign_in_error(error, address))?;
+    if !user.admin {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("`{}` may not add machines; only administrators can", user.name),
+        ));
+    }
+    let admin = Principal::User { name: user.name, admin: true };
+    create_client(&state, &admin, request.name, request.repo).await
+}
+
+async fn create_client(
+    state: &AppState,
+    admin: &Principal,
+    name: String,
+    repo: Option<String>,
+) -> Result<Response, ApiError> {
+    let repo = repo.filter(|repo| !repo.is_empty()).unwrap_or(name.clone());
     let auth = state.auth.clone();
-    let (client, token) =
-        off_thread(move || auth.credentials.add_client(&request.name, &repo)).await??;
+    let (client, token) = off_thread(move || auth.credentials.add_client(&name, &repo)).await??;
     tracing::info!(client = %client.name, repo = %client.repo, "client added by {admin}");
     let client = ClientInfo {
         name: client.name,
@@ -462,7 +493,8 @@ async fn add_client(
         last_seen: None,
     };
     let fingerprint = state.fingerprint.clone();
-    Ok((StatusCode::CREATED, Json(NewClientResponse { client, token, fingerprint })))
+    let response = NewClientResponse { client, token, fingerprint };
+    Ok((StatusCode::CREATED, [no_store()], Json(response)).into_response())
 }
 
 async fn remove_client(

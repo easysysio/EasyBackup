@@ -16,8 +16,8 @@ use crate::manifest::{
     PROTOCOL_VERSION, Snapshot, SnapshotSummary, validate_hash, validate_repo_name,
 };
 use crate::protocol::{
-    ErrorBody, GcReport, Identity, MissingChunksRequest, MissingChunksResponse, RepoInfo,
-    ServerInfo, ServerStats,
+    ErrorBody, GcReport, Identity, MissingChunksRequest, MissingChunksResponse, NewClientResponse,
+    RegisterRequest, RepoInfo, ServerInfo, ServerStats,
 };
 use crate::tls::{Fingerprint, Observed, TlsConnector};
 
@@ -101,6 +101,39 @@ impl Client {
     /// Who the server takes this client to be.
     pub fn whoami(&self) -> Result<Identity> {
         self.get_json("/v1/whoami")
+    }
+
+    /// Adds this machine to the server, using an administrator's password, and
+    /// returns the token it gets.
+    pub fn register(&self, request: &RegisterRequest) -> Result<NewClientResponse> {
+        // Also makes sure that this is an EasyBackup server at all before a
+        // password is sent to it.
+        let anonymous = Self { token: None, ..self.clone() };
+        if !anonymous.info()?.has_users {
+            return Err(Error::Config(format!(
+                "this server has no accounts yet. Open {} in a browser to create the \
+                 administrator account, then register this machine",
+                self.base_url
+            )));
+        }
+        // Not retried: each attempt counts towards the limit on wrong passwords,
+        // and a lost answer may still have added the client.
+        let res = self
+            .agent
+            .post(self.url("/v1/register"))
+            .send_json(request)
+            .map_err(|e| self.transport_error(e))?;
+        read_json(res).map_err(|error| match error {
+            Error::Server { status: 409, message } => Error::Server {
+                status: 409,
+                message: format!(
+                    "{message}. Choose another name or, if this is the same machine, first \
+                     revoke the old one under Clients on the server's web page; its backups \
+                     are kept"
+                ),
+            },
+            other => other,
+        })
     }
 
     /// Checks that the server accepts this client's token for `repo`.
@@ -214,7 +247,11 @@ impl Client {
         match repo {
             Some(repo) => {
                 validate_repo_name(repo)?;
-                self.get_json(&format!("/v1/repos/{repo}/snapshots"))
+                match self.get_json(&format!("/v1/repos/{repo}/snapshots")) {
+                    // The first backup creates the repository.
+                    Err(Error::Server { status: 404, .. }) => Ok(Vec::new()),
+                    result => result,
+                }
             }
             None => self.get_json("/v1/snapshots"),
         }

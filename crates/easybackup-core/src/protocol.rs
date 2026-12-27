@@ -6,6 +6,7 @@
 //! POST   /v1/session                       sign in with a password, get a cookie
 //! DELETE /v1/session                       sign out
 //! POST   /v1/setup                         create the first account, on a new server
+//! POST   /v1/register                      add a client with an administrator's password
 //! GET    /v1/repos                         repositories known to the server
 //! POST   /v1/repos/{repo}/chunks/missing   which of these chunks must be uploaded
 //! PUT    /v1/chunks/{hash}                 upload one chunk (body = raw bytes)
@@ -123,6 +124,19 @@ pub struct ClientInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewClientRequest {
+    pub name: String,
+    /// Defaults to the client's name.
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+/// Adds the calling machine as a client, on the word of an administrator who
+/// types their name and password on it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    pub username: String,
+    pub password: String,
+    /// Name for the client.
     pub name: String,
     /// Defaults to the client's name.
     #[serde(default)]

@@ -4,6 +4,7 @@
 //! every 30m | every 6h | every 2d | hourly
 //! daily 02:00
 //! weekly sun 03:00 | weekly mon,wed,fri 18:30 | weekdays 18:00
+//! manual
 //! ```
 //!
 //! Clock times are local to the machine and follow daylight saving changes.
@@ -35,6 +36,8 @@ const DAYS: [(Weekday, &str, &str); 7] = [
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum Schedule {
+    /// Only when somebody starts it.
+    Manual,
     /// A fixed time after the previous run started.
     Every {
         minutes: u32,
@@ -50,10 +53,11 @@ pub enum Schedule {
 }
 
 impl Schedule {
-    /// The first run strictly after `after`.
-    pub fn next_after(&self, after: &Zoned) -> Result<Zoned> {
+    /// The first run strictly after `after`, or `None` if it never runs by itself.
+    pub fn next_after(&self, after: &Zoned) -> Result<Option<Zoned>> {
         let out_of_range = |e: jiff::Error| Error::other(format!("schedule out of range: {e}"));
-        match self {
+        let next = match self {
+            Schedule::Manual => return Ok(None),
             Schedule::Every { minutes } => after
                 .checked_add(SignedDuration::from_mins(i64::from(*minutes)))
                 .map_err(out_of_range),
@@ -61,7 +65,8 @@ impl Schedule {
             Schedule::Weekly { days, at } => {
                 next_clock_time(after, *at, |day| days.contains(&day)).map_err(out_of_range)
             }
-        }
+        };
+        next.map(Some)
     }
 }
 
@@ -86,6 +91,7 @@ fn next_clock_time(
 impl fmt::Display for Schedule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Schedule::Manual => f.write_str("manual"),
             Schedule::Every { minutes } if minutes % MINUTES_PER_DAY == 0 => {
                 write!(f, "every {}d", minutes / MINUTES_PER_DAY)
             }
@@ -113,6 +119,7 @@ impl FromStr for Schedule {
         let lower = text.trim().to_ascii_lowercase();
         let words: Vec<&str> = lower.split_whitespace().collect();
         let parsed = match words.as_slice() {
+            ["manual"] => Some(Schedule::Manual),
             ["hourly"] => Some(Schedule::Every { minutes: MINUTES_PER_HOUR }),
             ["every", interval] => {
                 parse_interval(interval).map(|minutes| Schedule::Every { minutes })
@@ -129,8 +136,8 @@ impl FromStr for Schedule {
         };
         parsed.ok_or_else(|| {
             Error::Config(format!(
-                "`{}` is not a schedule; try `every 6h`, `daily 02:00`, `weekdays 18:00` or \
-                 `weekly mon,thu 02:00`",
+                "`{}` is not a schedule; try `every 6h`, `daily 02:00`, `weekdays 18:00`, \
+                 `weekly mon,thu 02:00` or `manual`",
                 text.trim()
             ))
         })
@@ -187,13 +194,14 @@ mod tests {
 
     fn next(schedule: &str, after: &str) -> String {
         let after: Zoned = after.parse().unwrap();
-        let next = schedule.parse::<Schedule>().unwrap().next_after(&after).unwrap();
+        let next = schedule.parse::<Schedule>().unwrap().next_after(&after).unwrap().unwrap();
         next.strftime("%Y-%m-%dT%H:%M%:z").to_string()
     }
 
     #[test]
     fn schedules_round_trip_through_text() {
         for (written, canonical) in [
+            ("Manual", "manual"),
             ("hourly", "every 1h"),
             ("every 90m", "every 90m"),
             ("Every 48h", "every 2d"),

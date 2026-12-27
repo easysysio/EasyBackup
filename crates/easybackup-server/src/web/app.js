@@ -570,6 +570,12 @@ byId("client-form").addEventListener("submit", async (event) => {
   }
 });
 
+// This page may be open on the server itself, under a name that leads nowhere
+// from another machine.
+const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+byId("register-command").textContent =
+  `sudo easybackup register ${local ? location.origin.replace(location.hostname, "<this server's address>") : location.origin}`;
+
 function showToken({ client, token, fingerprint }) {
   // Every value is limited to characters that need no quoting in any shell.
   let command = `easybackup config set --server ${location.origin} --repo ${client.repo}`;

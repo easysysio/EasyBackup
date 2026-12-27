@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::config::ClientConfig;
 use crate::error::{Error, IoContext, Result};
 
 const LAUNCHD_LABEL: &str = "io.easysys.easybackup.agent";
@@ -18,6 +19,13 @@ pub enum Scope {
     User,
     /// Runs as root or SYSTEM from boot. Installing it needs an administrator.
     System,
+}
+
+impl Scope {
+    /// The machine-wide config file goes with the machine-wide service.
+    pub fn for_config(config: &Path) -> Self {
+        if config == ClientConfig::system_path() { Scope::System } else { Scope::User }
+    }
 }
 
 #[derive(Debug, Clone)]

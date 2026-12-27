@@ -15,7 +15,7 @@ use easybackup_core::chunker::ChunkConfig;
 use easybackup_core::client::{Client, Trust};
 use easybackup_core::config::{BackupJob, ClientConfig};
 use easybackup_core::pattern::PatternSet;
-use easybackup_core::protocol::{IdentityKind, NewClientResponse};
+use easybackup_core::protocol::{IdentityKind, NewClientResponse, RegisterRequest};
 use easybackup_core::restore::{self, RestoreOptions};
 use easybackup_server::api::{self, AppState};
 use easybackup_server::auth::Auth;
@@ -928,4 +928,63 @@ fn a_server_in_use_is_not_there_for_the_taking() {
     let without_web = TestServer::start_with_tokens(false, false, &[]);
     assert!(!without_web.client_with_token(None).info().unwrap().needs_setup);
     assert_eq!(set_up(&without_web, "mallory", PASSWORD).status(), 404);
+}
+
+#[test]
+fn a_machine_registers_with_a_password_and_keeps_a_token() {
+    const PASSWORD: &str = "correct horse battery";
+    let server = TestServer::start_with_tokens(true, true, &[]);
+    let home = tempfile::tempdir().unwrap();
+    let files = ClientFiles::new(home.path().join("etc/config.json"));
+    let mut config = ClientConfig {
+        server: Some(format!("https://{}", server.address)),
+        fingerprint: server.tls.as_ref().map(|tls| tls.fingerprint.to_string()),
+        ..ClientConfig::default()
+    };
+    let client = config.client().unwrap();
+    let request = |username: &str, password: &str, name: &str| RegisterRequest {
+        username: username.into(),
+        password: password.into(),
+        name: name.into(),
+        repo: None,
+    };
+    // Only the part without the token can be printed when a test fails.
+    let attempt = |username: &str, password: &str, name: &str| {
+        client.register(&request(username, password, name)).map(|registered| registered.client)
+    };
+
+    let nobody = attempt("admin", PASSWORD, "laptop").unwrap_err();
+    assert!(nobody.to_string().contains("no accounts yet"), "{nobody}");
+
+    server.auth.credentials.add_user("admin", PASSWORD, true).unwrap();
+    server.auth.credentials.add_user("dana", PASSWORD, false).unwrap();
+    assert_eq!(status_of(attempt("admin", "not the password", "laptop")), 401);
+    assert_eq!(status_of(attempt("dana", PASSWORD, "laptop")), 403);
+    assert_eq!(status_of(attempt("admin", PASSWORD, "not a name")), 400);
+    assert!(server.auth.credentials.current().unwrap().clients.is_empty());
+
+    let registered = client.register(&request("admin", PASSWORD, "laptop")).unwrap();
+    assert_eq!(status_of(attempt("admin", PASSWORD, "laptop")), 409);
+
+    // What was handed out is all the machine needs, by hand and on schedule.
+    let source = make_source();
+    config.use_registration(&registered);
+    config.add_job(BackupJob::new("by-hand", source.path(), "manual".parse().unwrap())).unwrap();
+    config.add_job(BackupJob::new("hourly", source.path(), "hourly".parse().unwrap())).unwrap();
+    config.save_to(&files.config).unwrap();
+    assert!(!std::fs::read_to_string(&files.config).unwrap().contains(PASSWORD));
+
+    let machine = config.client().unwrap();
+    assert!(machine.snapshots(Some("laptop")).unwrap().is_empty(), "nothing yet is no error");
+    let mut log = Log::File(files.log());
+    while agent::run_due(&files, &mut log).unwrap() {}
+    let tags = || -> Vec<_> {
+        machine.snapshots(Some("laptop")).unwrap().into_iter().flat_map(|s| s.tags).collect()
+    };
+    assert_eq!(tags(), ["hourly"], "the agent leaves manual jobs alone");
+    agent::run_job(&files, "by-hand", &mut |_| {}).unwrap();
+    assert_eq!(tags().len(), 2);
+    assert_eq!(machine.whoami().unwrap().kind, IdentityKind::Client);
+    let id = &machine.snapshots(Some("laptop")).unwrap()[0].id;
+    assert_eq!(status_of(machine.delete_snapshot("laptop", id)), 403);
 }

@@ -18,7 +18,8 @@ fn main() -> eframe::Result<()> {
 
     // A broken config file should not stop the window from opening; the user
     // needs the window to fix it.
-    let config = ClientConfig::load().unwrap_or_else(|error| {
+    let config = ClientConfig::usable_path().and_then(|path| ClientConfig::load_at(&path));
+    let config = config.unwrap_or_else(|error| {
         tracing::warn!(%error, "could not read the config file, starting with empty settings");
         ClientConfig::default()
     });
