@@ -38,7 +38,7 @@ Includes everything meant for 0.1.1, which was never released.
 - The server makes sure that new data is on the disk before a backup counts as done; a first backup of many small files takes longer.
 - The service keeps its data directory, `/var/lib/easybackup`, readable by itself and root only.
 - The README covers installing and using EasyBackup, and no longer how to build it.
-- `cargo clippy` must pass on Linux, macOS and Windows before a release is built.
+- `cargo clippy` runs on Linux, macOS and Windows on every push, and must pass on Linux before a release is built.
 - Replaced withdrawn versions of `clipboard-win`, `pin-project-lite` and `serde`.
 
 ### Fixed

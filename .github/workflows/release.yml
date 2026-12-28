@@ -11,9 +11,13 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
-  # Clippy and the audit, before anything is built.
+  # Clippy and the audit, before anything is built. The push to main has already
+  # run clippy on every system, so only tag a commit whose checks have passed.
+  # Once more on Linux is enough here, without waiting for another Mac.
   checks:
     uses: ./.github/workflows/checks.yml
+    with:
+      clippy-on: '["ubuntu-latest"]'
 
   version:
     runs-on: ubuntu-latest
