@@ -81,6 +81,7 @@ pub fn restore_manifest(
     options: &RestoreOptions,
     progress: &mut dyn FnMut(RestoreProgress),
 ) -> Result<RestoreOutcome> {
+    let client = &client.patient();
     let mut selected: Vec<&Entry> = snapshot
         .entries
         .iter()

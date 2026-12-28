@@ -61,7 +61,8 @@ impl Error {
     pub fn is_transient(&self) -> bool {
         match self {
             Error::Transport(_) => true,
-            Error::Server { status, .. } => *status == 429 || *status >= 500,
+            // 507: a full disk does not empty itself in a moment.
+            Error::Server { status, .. } => *status == 429 || (*status >= 500 && *status != 507),
             _ => false,
         }
     }

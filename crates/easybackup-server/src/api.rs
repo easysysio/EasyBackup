@@ -15,10 +15,10 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router, middleware};
 use easybackup_core::manifest::{EntryKind, PROTOCOL_VERSION, Snapshot, SnapshotSummary};
 use easybackup_core::protocol::{
-    ChangePasswordRequest, ClientInfo, ErrorBody, GcReport, Identity, MissingChunksRequest,
-    MissingChunksResponse, NewClientRequest, NewClientResponse, NewUserRequest, RegisterRequest,
-    RepoInfo, ServerInfo, ServerStats, SetOwnerRequest, SetPasswordRequest, SignInRequest,
-    UserInfo,
+    ChangePasswordRequest, ClientInfo, ErrorBody, GcReport, Identity, MAX_CHECKED_CHUNKS,
+    MissingChunksRequest, MissingChunksResponse, NewClientRequest, NewClientResponse,
+    NewUserRequest, RegisterRequest, RepoInfo, ServerInfo, ServerStats, SetOwnerRequest,
+    SetPasswordRequest, SignInRequest, UserInfo,
 };
 
 use crate::auth::{Auth, Principal, Refusal, SESSION_COOKIE, SignInError};
@@ -73,6 +73,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/stats", get(stats))
         .route("/v1/snapshots", get(list_all_snapshots))
         .route("/v1/repos/{repo}/chunks/missing", post(missing_chunks))
+        .route("/v1/repos/{repo}/chunks/check", post(check_chunks))
         .route("/v1/repos/{repo}/snapshots/{id}", get(get_snapshot).delete(delete_snapshot))
         .route("/v1/repos/{repo}/snapshots/{id}/file", get(download_file))
         .route("/v1/maintenance/gc", post(collect_garbage));
@@ -606,16 +607,35 @@ async fn missing_chunks(
     Path(repo): Path<String>,
     Json(request): Json<MissingChunksRequest>,
 ) -> Result<Json<MissingChunksResponse>, ApiError> {
-    if request.hashes.len() > 10_000 {
+    ask_store(state, repo, request, 10_000, Store::missing_chunks).await
+}
+
+/// Like [`missing_chunks`], but reads each one: also names those that are damaged.
+async fn check_chunks(
+    State(state): State<AppState>,
+    Path(repo): Path<String>,
+    Json(request): Json<MissingChunksRequest>,
+) -> Result<Json<MissingChunksResponse>, ApiError> {
+    ask_store(state, repo, request, MAX_CHECKED_CHUNKS, Store::bad_chunks).await
+}
+
+async fn ask_store(
+    state: AppState,
+    repo: String,
+    request: MissingChunksRequest,
+    limit: usize,
+    question: fn(&Store, &[String]) -> Result<Vec<String>, StoreError>,
+) -> Result<Json<MissingChunksResponse>, ApiError> {
+    if request.hashes.len() > limit {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            "ask about at most 10000 chunks at a time".into(),
+            format!("ask about at most {limit} chunks at a time"),
         ));
     }
     let missing = blocking(state, move |store| {
         easybackup_core::manifest::validate_repo_name(&repo)
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
-        store.missing_chunks(&request.hashes)
+        question(store, &request.hashes)
     })
     .await?;
     Ok(Json(MissingChunksResponse { missing }))
@@ -807,6 +827,16 @@ impl From<StoreError> for ApiError {
                 StatusCode::BAD_REQUEST,
                 "chunk contents do not match the address they were uploaded under".into(),
             ),
+            error @ StoreError::Damaged(_) => ApiError(StatusCode::GONE, error.to_string()),
+            StoreError::Io { ref source, .. }
+                if matches!(
+                    source.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                ) =>
+            {
+                tracing::error!(%error, "the disk is full");
+                ApiError(StatusCode::INSUFFICIENT_STORAGE, "the server's disk is full".into())
+            }
             // Internal failures are logged in full but reported briefly: the
             // client cannot act on a server path or errno.
             other => {

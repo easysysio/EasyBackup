@@ -119,7 +119,7 @@ enum Command {
     Ls(LsArgs),
     /// Restore a snapshot into a directory
     Restore(RestoreArgs),
-    /// Check that every chunk a snapshot needs is still on the server
+    /// Have the server read everything a snapshot needs, to check that it is intact
     Verify(SnapshotRef),
     /// Delete a snapshot (its data is freed by the next `gc`)
     Forget(SnapshotRef),
@@ -617,14 +617,18 @@ fn verify(cli: &Cli, reference: &str) -> Result<()> {
 
     let missing = backup::verify(&client, &snapshot)?;
     if missing.is_empty() {
-        println!("{}: all {} chunks present", snapshot.id, snapshot.stats.unique_chunks);
+        println!(
+            "{}: all {} chunks are there and intact",
+            snapshot.id, snapshot.stats.unique_chunks
+        );
         return Ok(());
     }
     for hash in missing.iter().take(20) {
-        eprintln!("missing chunk {hash}");
+        eprintln!("missing or damaged chunk {hash}");
     }
     bail!(
-        "{} is not restorable: {} chunk(s) are missing from the server",
+        "{} cannot be restored completely: {} chunk(s) are missing or damaged on the server. If \
+         the files are still unchanged on this machine, back it up again to repair them",
         snapshot.id,
         missing.len()
     );

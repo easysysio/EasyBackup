@@ -5,16 +5,24 @@
 //! <data>/repos/<repo>/snapshots/<id>.json        full manifest
 //! <data>/repos/<repo>/index/<id>.json            summary, for cheap listings
 //! <data>/tmp/                                    staging for atomic writes
+//! <data>/damaged/<hash>                          chunks that no longer match
 //! ```
 //!
 //! Nothing here needs a database: chunk names are their own content addresses,
 //! so writes are idempotent and two clients uploading the same chunk race
 //! harmlessly.
+//!
+//! A chunk under `objects/` is taken to be whole for ever after, by every
+//! machine, so none may get there before the disk really has it: a power cut
+//! would leave an empty file that no later backup replaces. Waiting for the disk
+//! after each chunk would make small files crawl, so chunks gather in `tmp/`, and
+//! move in batches, at the latest before the snapshot that needs them.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use easybackup_core::manifest::{Snapshot, SnapshotSummary, validate_hash, validate_repo_name};
@@ -29,6 +37,13 @@ const GC_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Chunks older than this have their age reset when a client relies on them.
 /// Well under [`GC_GRACE`], but long enough that hourly backups rarely write.
 const REFRESH_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Staged chunks move to `objects/` once there are this many, or this much.
+const STAGED_CHUNKS: usize = 2048;
+const STAGED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How many files to wait for at once. Journals write them out together.
+const SYNC_THREADS: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -46,6 +61,12 @@ pub enum StoreError {
 
     #[error("chunk contents do not match the address they were uploaded under")]
     HashMismatch,
+
+    #[error(
+        "chunk {0} is damaged on the server's disk. It was set aside; if the file it belongs to \
+         is unchanged, the next backup stores it again"
+    )]
+    Damaged(String),
 
     #[error("{context}: {source}")]
     Io {
@@ -74,23 +95,62 @@ pub struct Store {
     /// Held for reading by writers and for writing by garbage collection.
     gc_lock: RwLock<()>,
     temp_counter: AtomicU64,
+    staged: Mutex<Staged>,
+    /// Held while staged chunks move, so that whoever needs them waits.
+    settling: Mutex<()>,
+    /// Held while a damaged chunk is set aside.
+    damage: Mutex<()>,
+}
+
+/// Chunks that are in `tmp/`, by hash.
+#[derive(Debug, Default)]
+struct Staged {
+    chunks: HashMap<String, (PathBuf, u64)>,
+    bytes: u64,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Store {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        for dir in ["objects", "repos", "tmp"] {
+        for dir in ["objects", "repos", "tmp", "damaged"] {
             let path = root.join(dir);
             std::fs::create_dir_all(&path)
                 .map_err(io(format!("could not create {}", path.display())))?;
         }
-        // Staging files from a previous run are orphans; nothing references them.
-        if let Ok(entries) = std::fs::read_dir(root.join("tmp")) {
-            for entry in entries.flatten() {
-                let _ = std::fs::remove_file(entry.path());
+        let store = Self {
+            root,
+            gc_lock: RwLock::new(()),
+            temp_counter: AtomicU64::new(0),
+            staged: Mutex::default(),
+            settling: Mutex::default(),
+            damage: Mutex::default(),
+        };
+        store.recover_staged()?;
+        Ok(store)
+    }
+
+    /// Keeps the chunks a previous run had staged, for the client that already
+    /// sent them and may still be waiting to go on. The rest are orphans.
+    fn recover_staged(&self) -> Result<()> {
+        let Ok(entries) = std::fs::read_dir(self.root.join("tmp")) else { return Ok(()) };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let hash = name.to_str().and_then(|n| n.strip_suffix(".chunk")?.split('-').next());
+            if let Some(hash) = hash
+                && let Ok(data) = std::fs::read(&path)
+                && blake3::hash(&data).to_hex().as_str() == hash
+            {
+                self.stage(hash, path, data.len() as u64);
+            } else {
+                let _ = std::fs::remove_file(&path);
             }
         }
-        Ok(Self { root, gc_lock: RwLock::new(()), temp_counter: AtomicU64::new(0) })
+        self.settle()
     }
 
     pub fn root(&self) -> &Path {
@@ -104,7 +164,64 @@ impl Store {
     }
 
     pub fn has_chunk(&self, hash: &str) -> bool {
-        validate_hash(hash).is_ok() && self.object_path(hash).exists()
+        validate_hash(hash).is_ok() && (self.is_staged(hash) || self.object_path(hash).exists())
+    }
+
+    fn is_staged(&self, hash: &str) -> bool {
+        lock(&self.staged).chunks.contains_key(hash)
+    }
+
+    /// Notes a chunk that was written to `tmp/`. True once it is time to
+    /// [`settle`](Self::settle).
+    fn stage(&self, hash: &str, path: PathBuf, size: u64) -> bool {
+        let mut staged = lock(&self.staged);
+        if staged.chunks.contains_key(hash) {
+            drop(staged);
+            let _ = std::fs::remove_file(path);
+            return false;
+        }
+        staged.chunks.insert(hash.to_string(), (path, size));
+        staged.bytes += size;
+        staged.chunks.len() >= STAGED_CHUNKS || staged.bytes >= STAGED_BYTES
+    }
+
+    /// Moves the staged chunks to their place once the disk has them.
+    fn settle(&self) -> Result<()> {
+        let _guard = lock(&self.settling);
+        let batch: Vec<(String, PathBuf, u64)> = lock(&self.staged)
+            .chunks
+            .iter()
+            .map(|(hash, (path, size))| (hash.clone(), path.clone(), *size))
+            .collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
+
+        let mut shards = BTreeSet::new();
+        for (hash, ..) in &batch {
+            let shard = self.root.join("objects").join(&hash[..2]);
+            if shards.insert(shard.clone()) {
+                std::fs::create_dir_all(&shard)
+                    .map_err(io(format!("could not create {}", shard.display())))?;
+            }
+        }
+
+        at_once(&batch, |(hash, path, size)| {
+            let target = self.object_path(hash);
+            File::options()
+                .append(true)
+                .open(path)
+                .and_then(|file| file.sync_all())
+                .and_then(|()| std::fs::rename(path, &target))
+                .map_err(io(format!("could not store {}", target.display())))?;
+            let mut staged = lock(&self.staged);
+            staged.chunks.remove(hash);
+            staged.bytes -= size;
+            Ok(())
+        })?;
+
+        shards.insert(self.root.join("objects"));
+        at_once(&Vec::from_iter(shards), |shard| sync_dir(shard))
     }
 
     /// Returns the subset of `hashes` the store does not hold.
@@ -116,7 +233,7 @@ impl Store {
         let mut missing = Vec::new();
         for hash in hashes {
             validate_hash(hash).map_err(|e| StoreError::Invalid(e.to_string()))?;
-            if !self.refresh(&self.object_path(hash)) {
+            if !self.is_staged(hash) && !self.refresh(&self.object_path(hash)) {
                 missing.push(hash.clone());
             }
         }
@@ -151,25 +268,74 @@ impl Store {
         }
 
         let _guard = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
-        let path = self.object_path(hash);
-        if self.refresh(&path) {
+        if self.is_staged(hash) || self.refresh(&self.object_path(hash)) {
             return Ok(false);
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(io(format!("could not create {}", parent.display())))?;
+        let counter = self.temp_counter.fetch_add(1, Ordering::Relaxed);
+        let temp =
+            self.root.join("tmp").join(format!("{hash}-{}-{counter}.chunk", std::process::id()));
+        std::fs::write(&temp, data).map_err(|source| {
+            let _ = std::fs::remove_file(&temp);
+            io(format!("could not write {}", temp.display()))(source)
+        })?;
+        if self.stage(hash, temp, data.len() as u64) {
+            self.settle()?;
         }
-        self.write_atomically(&path, data)?;
         Ok(true)
     }
 
+    /// Reads a chunk, and makes sure it is still what was stored.
     pub fn get_chunk(&self, hash: &str) -> Result<Vec<u8>> {
         validate_hash(hash).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let data = self.read_chunk(hash)?;
+        if blake3::hash(&data).to_hex().as_str() == hash {
+            return Ok(data);
+        }
+        self.set_aside(hash)
+    }
+
+    fn read_chunk(&self, hash: &str) -> Result<Vec<u8>> {
+        let staged = lock(&self.staged).chunks.get(hash).map(|(path, _)| path.clone());
+        // One that is no longer staged has just moved.
+        if let Some(data) = staged.and_then(|path| std::fs::read(path).ok()) {
+            return Ok(data);
+        }
         let path = self.object_path(hash);
         std::fs::read(&path).map_err(|source| match source.kind() {
             std::io::ErrorKind::NotFound => StoreError::NotFound(format!("chunk {hash}")),
             _ => StoreError::Io { context: format!("could not read {}", path.display()), source },
         })
+    }
+
+    /// Moves a damaged chunk out of the way: while it is there, every backup
+    /// takes it for a good one and does not send it again.
+    fn set_aside(&self, hash: &str) -> Result<Vec<u8>> {
+        let _guard = lock(&self.damage);
+        // Somebody else may have done it, and a backup replaced it, meanwhile.
+        let data = self.read_chunk(hash)?;
+        if blake3::hash(&data).to_hex().as_str() == hash {
+            return Ok(data);
+        }
+        let path = self.object_path(hash);
+        let aside = self.root.join("damaged").join(hash);
+        std::fs::rename(&path, &aside)
+            .map_err(io(format!("could not set {} aside", path.display())))?;
+        tracing::error!(path = %aside.display(), "a chunk was damaged on disk, and set aside");
+        Err(StoreError::Damaged(hash.to_string()))
+    }
+
+    /// Returns the subset of `hashes` that cannot be restored: those the store
+    /// does not hold, and those whose contents are damaged.
+    pub fn bad_chunks(&self, hashes: &[String]) -> Result<Vec<String>> {
+        let mut bad = Vec::new();
+        for hash in hashes {
+            match self.get_chunk(hash) {
+                Ok(_) => {}
+                Err(StoreError::NotFound(_) | StoreError::Damaged(_)) => bad.push(hash.clone()),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(bad)
     }
 
     // ---- snapshots --------------------------------------------------------
@@ -193,6 +359,7 @@ impl Store {
         }
 
         let _guard = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
+        self.settle()?;
 
         // A snapshot that cannot be restored must not look like a good backup.
         let distinct: HashSet<&str> = snapshot.chunk_hashes().collect();
@@ -205,6 +372,8 @@ impl Store {
             .map_err(io(format!("could not create {}", dir.display())))?;
         std::fs::create_dir_all(dir.join("index"))
             .map_err(io(format!("could not create {}", dir.display())))?;
+        sync_dir(&dir)?;
+        sync_dir(&self.root.join("repos"))?;
 
         snapshot.id = new_snapshot_id();
         while dir.join("snapshots").join(format!("{}.json", snapshot.id)).exists() {
@@ -273,22 +442,46 @@ impl Store {
         }
 
         let mut summaries = Vec::new();
-        let entries =
-            std::fs::read_dir(&index).map_err(io(format!("could not list {}", index.display())))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            match std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
-                Some(summary) => summaries.push(summary),
-                None => {
-                    tracing::warn!(path = %path.display(), "ignoring unreadable snapshot index entry")
-                }
+        for id in self.snapshot_ids(&dir)? {
+            let path = index.join(format!("{id}.json"));
+            let indexed = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            match indexed.map_or_else(|| self.index_again(repo, &id, &path), Ok) {
+                Ok(summary) => summaries.push(summary),
+                // Deleted since it was listed.
+                Err(StoreError::NotFound(_)) => {}
+                Err(error) => tracing::error!(%error, "a snapshot cannot be read"),
             }
         }
         sort_newest_first(&mut summaries);
         Ok(summaries)
+    }
+
+    /// The index only saves reading manifests; what it lost comes from those.
+    fn index_again(&self, repo: &str, id: &str, path: &Path) -> Result<SnapshotSummary> {
+        let summary = self.get_snapshot(repo, id)?.summary();
+        tracing::warn!(path = %path.display(), "a snapshot was not in the index; adding it");
+        let json = serde_json::to_vec(&summary).unwrap_or_default();
+        if let Err(error) = self.write_atomically(path, &json) {
+            tracing::warn!(%error, "could not add it");
+        }
+        Ok(summary)
+    }
+
+    /// The ids of a repository's snapshots, by their manifests. An error, and not
+    /// a shorter list, if some cannot be seen: cleanup goes by it.
+    fn snapshot_ids(&self, repo_dir: &Path) -> Result<Vec<String>> {
+        let dir = repo_dir.join("snapshots");
+        let failed = || io(format!("could not list {}", dir.display()));
+        let entries = match std::fs::read_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries.map_err(failed())?,
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let name = entry.map_err(failed())?.file_name();
+            ids.extend(name.to_str().and_then(|n| n.strip_suffix(".json")).map(str::to_string));
+        }
+        Ok(ids)
     }
 
     /// Summaries across every repository, newest first.
@@ -319,8 +512,10 @@ impl Store {
         let mut names = Vec::new();
         let entries =
             std::fs::read_dir(&repos).map_err(io(format!("could not list {}", repos.display())))?;
-        for entry in entries.flatten() {
-            if !entry.path().is_dir() {
+        for entry in entries {
+            let failed = || io(format!("could not list {}", repos.display()));
+            let entry = entry.map_err(failed())?;
+            if !std::fs::metadata(entry.path()).map_err(failed())?.is_dir() {
                 continue;
             }
             if let Some(name) = entry.file_name().to_str()
@@ -379,8 +574,13 @@ impl Store {
 
         let mut referenced: HashSet<String> = HashSet::new();
         for repo in self.repo_names()? {
-            for summary in self.list_snapshots(&repo)? {
-                let snapshot = self.get_snapshot(&repo, &summary.id)?;
+            // By the manifests, not the index: what is missing here is deleted.
+            for id in self.snapshot_ids(&self.repo_dir(&repo)?)? {
+                let snapshot = match self.get_snapshot(&repo, &id) {
+                    // Deleted since it was listed.
+                    Err(StoreError::NotFound(_)) => continue,
+                    snapshot => snapshot?,
+                };
                 referenced.extend(snapshot.chunk_hashes().map(str::to_string));
             }
         }
@@ -451,22 +651,50 @@ impl Store {
         Ok(accumulator)
     }
 
-    /// Writes through a staging file so readers never observe a partial file.
+    /// Writes through a staging file so readers never observe a partial file,
+    /// not even after a power cut.
     fn write_atomically(&self, path: &Path, data: &[u8]) -> Result<()> {
         let counter = self.temp_counter.fetch_add(1, Ordering::Relaxed);
         let temp = self.root.join("tmp").join(format!("{}-{counter}.part", std::process::id()));
-        std::fs::write(&temp, data).map_err(io(format!("could not write {}", temp.display())))?;
-        match std::fs::rename(&temp, path) {
-            Ok(()) => Ok(()),
-            Err(source) => {
-                let _ = std::fs::remove_file(&temp);
-                Err(StoreError::Io {
-                    context: format!("could not move data into {}", path.display()),
-                    source,
-                })
-            }
-        }
+        let written = File::create(&temp).and_then(|mut file| {
+            std::io::Write::write_all(&mut file, data)?;
+            file.sync_all()
+        });
+        written.and_then(|()| std::fs::rename(&temp, path)).map_err(|source| {
+            let _ = std::fs::remove_file(&temp);
+            io(format!("could not write {}", path.display()))(source)
+        })?;
+        path.parent().map_or(Ok(()), sync_dir)
     }
+}
+
+/// Runs `work` for each item, several at a time. All are tried, whatever fails.
+fn at_once<T: Sync>(items: &[T], work: impl Fn(&T) -> Result<()> + Sync) -> Result<()> {
+    let next = AtomicUsize::new(0);
+    let failure = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..SYNC_THREADS.min(items.len()) {
+            scope.spawn(|| {
+                while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if let Err(error) = work(item) {
+                        *lock(&failure) = Some(error);
+                    }
+                }
+            });
+        }
+    });
+    failure.into_inner().unwrap_or_else(PoisonError::into_inner).map_or(Ok(()), Err)
+}
+
+/// Waits until the disk has a directory's entries, as after a rename. Windows
+/// has no such thing: its file systems see to it themselves.
+fn sync_dir(path: &Path) -> Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(io(format!("could not write {} to disk", path.display())))
 }
 
 /// Orders snapshots by when they were taken, newest first.
@@ -639,6 +867,7 @@ mod tests {
         let data = b"left over from a forgotten snapshot".to_vec();
         let hash = blake3::hash(&data).to_hex().to_string();
         store.put_chunk(&hash, &data).unwrap();
+        store.settle().unwrap();
         let old = filetime::FileTime::from_system_time(SystemTime::now() - GC_GRACE * 2);
         filetime::set_file_mtime(store.object_path(&hash), old).unwrap();
 
@@ -683,5 +912,93 @@ mod tests {
 
         let _store = Store::open(dir.path()).unwrap();
         assert!(!stale.exists());
+    }
+
+    fn stored(store: &Store, data: &[u8]) -> String {
+        let hash = blake3::hash(data).to_hex().to_string();
+        store.put_chunk(&hash, data).unwrap();
+        store.create_snapshot("laptop", snapshot("laptop", vec![hash.clone()])).unwrap();
+        hash
+    }
+
+    #[test]
+    fn a_damaged_chunk_is_found_and_the_next_backup_replaces_it() {
+        let (_dir, store) = store();
+        let hash = stored(&store, b"precious");
+        let hashes = std::slice::from_ref(&hash);
+        assert!(store.bad_chunks(hashes).unwrap().is_empty());
+
+        std::fs::write(store.object_path(&hash), b"").unwrap();
+        assert_eq!(store.bad_chunks(hashes).unwrap(), hashes);
+        assert_eq!(store.missing_chunks(hashes).unwrap(), hashes, "so the client sends it");
+        assert!(store.put_chunk(&hash, b"precious").unwrap());
+        assert_eq!(store.get_chunk(&hash).unwrap(), b"precious");
+
+        store.settle().unwrap();
+        std::fs::write(store.object_path(&hash), b"rotten").unwrap();
+        assert!(matches!(store.get_chunk(&hash), Err(StoreError::Damaged(_))));
+        assert!(matches!(store.get_chunk(&hash), Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn a_lost_index_costs_nothing() {
+        let (_dir, store) = store();
+        let hash = stored(&store, b"still needed");
+        let before = store.list_snapshots("laptop").unwrap();
+        let entry = store.root().join("repos/laptop/index").join(format!("{}.json", before[0].id));
+        let old = filetime::FileTime::from_system_time(SystemTime::now() - GC_GRACE * 2);
+        filetime::set_file_mtime(store.object_path(&hash), old).unwrap();
+
+        std::fs::remove_file(&entry).unwrap();
+        assert_eq!(store.collect_garbage().unwrap().removed_objects, 0);
+        assert_eq!(store.list_snapshots("laptop").unwrap(), before);
+        assert!(entry.exists(), "it is put back");
+        std::fs::write(&entry, b"{").unwrap();
+        assert_eq!(store.list_snapshots("laptop").unwrap(), before);
+    }
+
+    #[test]
+    fn cleanup_deletes_nothing_when_a_manifest_cannot_be_read() {
+        let (_dir, store) = store();
+        let hash = stored(&store, b"whose am I?");
+        let id = store.list_snapshots("laptop").unwrap()[0].id.clone();
+        let old = filetime::FileTime::from_system_time(SystemTime::now() - GC_GRACE * 2);
+        filetime::set_file_mtime(store.object_path(&hash), old).unwrap();
+        std::fs::write(store.snapshot_path("laptop", &id).unwrap(), b"{").unwrap();
+        assert!(matches!(store.collect_garbage(), Err(StoreError::Corrupt { .. })));
+        assert!(store.has_chunk(&hash));
+    }
+
+    #[test]
+    fn chunks_sent_before_a_restart_are_still_there_after_it() {
+        let (dir, store) = store();
+        let hash = blake3::hash(b"sent").to_hex().to_string();
+        store.put_chunk(&hash, b"sent").unwrap();
+        assert!(!store.object_path(&hash).exists(), "not before the disk has it");
+        assert_eq!(store.get_chunk(&hash).unwrap(), b"sent");
+        // Cut off by the power, so that only a part of it was written.
+        let cut = blake3::hash(b"cut off").to_hex().to_string();
+        std::fs::write(store.root().join("tmp").join(format!("{cut}-1-1.chunk")), b"cut").unwrap();
+        drop(store);
+
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.object_path(&hash).exists());
+        assert!(!store.has_chunk(&cut));
+        assert_eq!(std::fs::read_dir(store.root().join("tmp")).unwrap().count(), 0);
+        store.create_snapshot("laptop", snapshot("laptop", vec![hash])).unwrap();
+    }
+
+    #[test]
+    fn many_chunks_do_not_wait_for_a_snapshot() {
+        let (_dir, store) = store();
+        for n in 0..STAGED_CHUNKS {
+            let data = n.to_string();
+            store
+                .put_chunk(blake3::hash(data.as_bytes()).to_hex().as_str(), data.as_bytes())
+                .unwrap();
+        }
+        assert_eq!(store.stats().unwrap().objects, STAGED_CHUNKS as u64);
+        assert!(lock(&store.staged).chunks.is_empty());
+        assert_eq!(lock(&store.staged).bytes, 0);
     }
 }

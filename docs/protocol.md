@@ -76,6 +76,7 @@ whatever name it carries, and refuse any other.
 | `POST` | `/v1/register` | `{"username": "…", "password": "…", "name": "…", "repo": "…"}` | the same as `POST /v1/clients`, on a password instead of a session |
 | `GET` | `/v1/stats` | — | `ServerStats`; administrators |
 | `POST` | `/v1/repos/{repo}/chunks/missing` | `{"hashes": [...]}` | `{"missing": [...]}` |
+| `POST` | `/v1/repos/{repo}/chunks/check` | `{"hashes": [...]}`, at most 64 | `{"missing": [...]}`: those that are missing, or damaged |
 | `PUT` | `/v1/chunks/{hash}` | raw chunk bytes | `201` stored, `200` already present |
 | `GET` | `/v1/chunks/{hash}` | — | raw chunk bytes |
 | `GET` | `/v1/snapshots` | — | `SnapshotSummary[]`, newest first, all repositories |
@@ -103,7 +104,10 @@ The server also serves its web interface at `/`, with `/app.js` and
 (the page holds no data of its own), and `--no-web` removes them.
 
 Failures always carry `{"error": "<human readable>"}`. Storing a snapshot that refers to chunks the
-server does not hold answers `409`; upload them and try again.
+server does not hold answers `409`; upload them and try again. A chunk that turns
+out to be damaged on the server's disk answers `410`, and is missing from then on,
+so that the next backup uploads it again. `507` means that the server's disk is
+full.
 
 ## Backing up
 

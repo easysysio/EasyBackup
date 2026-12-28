@@ -1,8 +1,9 @@
 //! Blocking HTTP client for the EasyBackup server.
 
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use ureq::Body;
@@ -16,14 +17,19 @@ use crate::manifest::{
     PROTOCOL_VERSION, Snapshot, SnapshotSummary, validate_hash, validate_repo_name,
 };
 use crate::protocol::{
-    ErrorBody, GcReport, Identity, MissingChunksRequest, MissingChunksResponse, NewClientResponse,
-    RegisterRequest, RepoInfo, ServerInfo, ServerStats,
+    ErrorBody, GcReport, Identity, MAX_CHECKED_CHUNKS, MissingChunksRequest, MissingChunksResponse,
+    NewClientResponse, RegisterRequest, RepoInfo, ServerInfo, ServerStats,
 };
 use crate::tls::{Fingerprint, Observed, TlsConnector};
 
 /// Chunks are at most a few MiB, but manifests of large trees can be big.
 const MAX_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
 const RETRIES: u32 = 3;
+
+/// How long a backup or restore that has begun waits for a server that went
+/// away: enough for it to restart, or for an update of its machine.
+const OUTAGE: Duration = Duration::from_secs(5 * 60);
+const LONGEST_PAUSE: Duration = Duration::from_secs(10);
 
 /// Which servers a [`Client`] is willing to talk to.
 #[derive(Debug, Clone, Default)]
@@ -42,6 +48,9 @@ pub struct Client {
     token: Option<String>,
     trust: Trust,
     observed: Arc<Mutex<Observed>>,
+    /// How long to wait for the server to come back, once it has answered.
+    outage: Duration,
+    answered: Arc<AtomicBool>,
 }
 
 impl Client {
@@ -75,7 +84,21 @@ impl Client {
                 .chain(TcpConnector::default())
                 .chain(TlsConnector::new(trust.fingerprint, observed.clone())?);
         let agent = ureq::Agent::with_parts(config, connector, DefaultResolver::default());
-        Ok(Self { agent, base_url, token, trust, observed })
+        Ok(Self {
+            agent,
+            base_url,
+            token,
+            trust,
+            observed,
+            outage: Duration::ZERO,
+            answered: Arc::default(),
+        })
+    }
+
+    /// For long work, which should survive a restart of the server. A server
+    /// that never answered is still given up on soon.
+    pub(crate) fn patient(&self) -> Self {
+        Self { outage: OUTAGE, answered: Arc::default(), ..self.clone() }
     }
 
     /// Fingerprint of the certificate the server last presented, trusted or not.
@@ -170,6 +193,31 @@ impl Client {
                 .map_err(|e| self.transport_error(e))?;
             read_json(res)
         })?;
+        Ok(response.missing)
+    }
+
+    /// Has the server read each of `hashes`, and returns those that are missing
+    /// or damaged. At most [`MAX_CHECKED_CHUNKS`] at a time.
+    pub fn check_chunks(&self, repo: &str, hashes: &[String]) -> Result<Vec<String>> {
+        validate_repo_name(repo)?;
+        let url = self.url(&format!("/v1/repos/{repo}/chunks/check"));
+        debug_assert!(hashes.len() <= MAX_CHECKED_CHUNKS);
+        let body = MissingChunksRequest { hashes: hashes.to_vec() };
+        let response: MissingChunksResponse = self
+            .retry(|| {
+                let res = self
+                    .authorize(self.agent.post(&url))
+                    .send_json(&body)
+                    .map_err(|e| self.transport_error(e))?;
+                read_json(res)
+            })
+            .map_err(|error| match error {
+                Error::Server { status: 404 | 405, .. } => Error::Protocol(
+                    "this server is too old to check what it stored; update it to 0.1.2 or later"
+                        .into(),
+                ),
+                error => error,
+            })?;
         Ok(response.missing)
     }
 
@@ -335,15 +383,34 @@ impl Client {
     /// failures rather than losing an hour of uploaded chunks.
     fn retry<T>(&self, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
         let mut attempt = 0;
+        let mut failing_since = None;
         loop {
-            match operation() {
-                Err(error) if error.is_transient() && attempt + 1 < RETRIES => {
-                    let backoff = Duration::from_millis(250 << attempt);
+            let result = operation();
+            // Of a server that restarts, a proxy in front of it says 502 to 504.
+            let away = matches!(
+                &result,
+                Err(Error::Transport(_) | Error::Server { status: 502..=504, .. })
+            );
+            if !away {
+                self.answered.store(true, Ordering::Relaxed);
+            }
+            let since = *failing_since.get_or_insert_with(Instant::now);
+            let wait =
+                away && self.answered.load(Ordering::Relaxed) && since.elapsed() < self.outage;
+            match result {
+                Err(error) if error.is_transient() && (wait || attempt + 1 < RETRIES) => {
+                    let backoff = Duration::from_millis(250 << attempt.min(6)).min(LONGEST_PAUSE);
                     tracing::warn!(%error, ?backoff, "request failed, retrying");
                     std::thread::sleep(backoff);
                     attempt += 1;
                 }
-                result => return result,
+                result => {
+                    if away {
+                        // A restore goes on to the next file: do not wait again.
+                        self.answered.store(false, Ordering::Relaxed);
+                    }
+                    return result;
+                }
             }
         }
     }
@@ -456,5 +523,37 @@ mod tests {
         for bad in ["", "../etc", "has space", "a/b"] {
             assert!(validate_snapshot_id(bad).is_err(), "{bad} should be rejected");
         }
+    }
+
+    #[test]
+    fn a_backup_waits_for_a_server_that_restarts_but_not_for_one_that_never_was() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn answer_once(listener: &TcpListener) {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n";
+            stream.write_all(format!("{head}[]").as_bytes()).unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = Client::new(&format!("http://{address}"), None).unwrap().patient();
+        let server = std::thread::spawn(move || {
+            answer_once(&listener);
+            drop(listener);
+            // Longer than the usual three attempts take.
+            std::thread::sleep(Duration::from_secs(2));
+            answer_once(&TcpListener::bind(address).unwrap());
+        });
+        client.repos().unwrap();
+        client.repos().expect("it came back");
+        server.join().unwrap();
+
+        let started = Instant::now();
+        let nobody = Client::new(&format!("http://{address}"), None).unwrap().patient();
+        assert!(matches!(nobody.repos(), Err(Error::Transport(_))));
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 }

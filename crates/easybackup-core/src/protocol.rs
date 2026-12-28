@@ -187,6 +187,10 @@ pub struct ServerStats {
     pub object_bytes: u64,
 }
 
+/// How many chunks one `chunks/check` may name: the server reads all of them
+/// before it answers.
+pub const MAX_CHECKED_CHUNKS: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MissingChunksRequest {
     pub hashes: Vec<String>,

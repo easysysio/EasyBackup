@@ -30,7 +30,7 @@ struct TestServer {
     address: SocketAddr,
     tls: Option<ServerTls>,
     auth: Arc<Auth>,
-    _data: tempfile::TempDir,
+    data: tempfile::TempDir,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -74,7 +74,7 @@ impl TestServer {
                 .expect("serve");
         });
 
-        Self { address, tls, auth, _data: data, shutdown: Some(shutdown_tx), thread: Some(thread) }
+        Self { address, tls, auth, data, shutdown: Some(shutdown_tx), thread: Some(thread) }
     }
 
     fn https_client(&self, trust: Trust) -> Client {
@@ -306,6 +306,31 @@ fn a_verified_snapshot_reports_no_missing_chunks() {
     let outcome = backup::backup(&client, &options("laptop", source.path()), &mut |_| {}).unwrap();
     let snapshot = client.snapshot("laptop", &outcome.summary.id).unwrap();
     assert!(backup::verify(&client, &snapshot).unwrap().is_empty());
+}
+
+#[test]
+fn a_damaged_file_is_found_and_the_next_backup_repairs_it() {
+    let server = TestServer::start();
+    let client = server.client();
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("a.txt"), b"the only file").unwrap();
+    let back_up = || backup::backup(&client, &options("laptop", source.path()), &mut |_| {});
+    let id = back_up().unwrap().summary.id;
+    let snapshot = client.snapshot("laptop", &id).unwrap();
+    let hash = snapshot.chunk_hashes().next().unwrap().to_string();
+
+    let object = server.data.path().join("objects").join(&hash[..2]).join(&hash);
+    std::fs::write(&object, b"the only filf").unwrap();
+    assert_eq!(backup::verify(&client, &snapshot).unwrap(), std::slice::from_ref(&hash));
+
+    back_up().unwrap();
+    assert!(backup::verify(&client, &snapshot).unwrap().is_empty(), "the old one works again too");
+    let target = tempfile::tempdir().unwrap();
+    let restored =
+        restore::restore(&client, &RestoreOptions::new("laptop", &id, target.path()), &mut |_| {})
+            .unwrap();
+    assert!(restored.warnings.is_empty());
+    assert_eq!(std::fs::read(target.path().join("a.txt")).unwrap(), b"the only file");
 }
 
 #[test]
@@ -677,6 +702,15 @@ fn names_that_are_only_awkward_elsewhere_are_restored() {
 
 // ---- who may do what --------------------------------------------------------
 
+/// Sends requests as they are, and hands back refusals like any other answer.
+///
+/// Each one gets a connection of its own: the server may close the one it
+/// refused a request on, and reusing it just then fails, mostly on Windows. The
+/// client tries again when that happens; these tests do not.
+fn browser() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).max_idle_connections(0).build().into()
+}
+
 fn status_of<T: std::fmt::Debug>(result: easybackup_core::Result<T>) -> u16 {
     match result {
         Err(Error::Server { status, .. }) => status,
@@ -743,8 +777,7 @@ fn a_person_signs_in_and_manages_clients() {
     let server = TestServer::start();
     server.auth.credentials.add_user("yariv", "correct horse battery", true).unwrap();
     let url = |path: &str| format!("http://{}{path}", server.address);
-    let agent: ureq::Agent =
-        ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let agent = browser();
     let sign_in = |password: &str| {
         agent
             .post(url("/v1/session"))
@@ -800,8 +833,7 @@ fn the_administrator_adds_people_who_cannot_delete() {
         .expect("backup")
         .summary
         .id;
-    let agent: ureq::Agent =
-        ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let agent = browser();
     let send = |method: &str, path: &str, credentials: (&str, &str), body: serde_json::Value| {
         let request = ureq::http::Request::builder()
             .method(method)
@@ -1028,14 +1060,13 @@ fn people_register_machines_and_see_only_their_own() {
     // A machine of one's own must not be a way into somebody else's backups.
     for repo in ["annas", "ANNAS", "web1", "old", "Old"] {
         // Where case matters, `Old` is another repository, and free.
-        if repo == "Old" && !server._data.path().join("repos/Old").exists() {
+        if repo == "Old" && !server.data.path().join("repos/Old").exists() {
             continue;
         }
         assert_eq!(refused("bob", "sneaky", Some(repo)), 409, "{repo}");
     }
 
-    let agent: ureq::Agent =
-        ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let agent = browser();
     let sign_in = |name: &str| {
         let body = serde_json::json!({ "username": name, "password": PASSWORD });
         let url = format!("http://{}/v1/session", server.address);

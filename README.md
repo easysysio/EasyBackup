@@ -316,7 +316,7 @@ easybackup backup <path>           Back up a file or directory
 easybackup snapshots               List snapshots
 easybackup ls <id|latest>          List what is inside a snapshot
 easybackup restore <id|latest>     Restore into a directory
-easybackup verify <id|latest>      Check every chunk is still on the server
+easybackup verify <id|latest>      Check that a snapshot is complete and intact
 easybackup forget <id|latest>      Delete a snapshot
 easybackup gc                      Delete chunks no snapshot references
 ```
@@ -438,7 +438,8 @@ Everything the server owns lives under one directory:
 <data>/objects/<first two hex digits>/<hash>   chunk contents, BLAKE3-addressed
 <data>/repos/<repo>/snapshots/<id>.json        full manifests
 <data>/repos/<repo>/index/<id>.json            summaries, for fast listings
-<data>/tmp/                                    staging for atomic writes
+<data>/tmp/                                    new data on its way to the disk
+<data>/damaged/                                chunks found damaged, set aside
 <data>/tls/                                    generated certificate and private key
 <data>/auth/credentials.json                   users and clients, as hashes
 ```
@@ -507,11 +508,10 @@ anything you cannot afford to lose.
   Put an encrypted filesystem underneath if that matters.
 - **No compression.** A gigabyte of logs costs a gigabyte, minus whatever
   deduplication saves.
-- **No scrub.** `verify` checks that every chunk a snapshot needs is *present*,
-  not that it still hashes correctly, so bit rot on the server is not detected
-  in advance. The client does verify each chunk as it downloads
-  it, so corruption surfaces during a restore — the worst moment to learn about
-  it. Downloads through the web interface are not verified client-side.
+- **No automatic check of old backups.** `easybackup verify` has the server read
+  everything a snapshot needs and names what is missing or damaged, but only when
+  you run it. Damaged data is set aside, and the next backup stores it again if
+  the file is still unchanged on its machine; if not, that version is lost.
 - **No off-site copy, no replication.** Copying the data directory somewhere
   else is your job (it is safe to copy: chunk files are immutable).
 

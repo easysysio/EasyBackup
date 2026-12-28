@@ -14,6 +14,7 @@ use crate::manifest::{
     Entry, EntryKind, PROTOCOL_VERSION, Snapshot, SnapshotSummary, Stats, validate_repo_name,
 };
 use crate::pattern::PatternSet;
+use crate::protocol::MAX_CHECKED_CHUNKS;
 use crate::util::{hostname, now_rfc3339, unix_mtime};
 
 /// Upload queue size. Chunks wait here so that presence can be checked in
@@ -93,6 +94,7 @@ pub fn backup(
         .sum();
     progress(Progress::Scanned { entries: scanned.len(), bytes: scanned_bytes });
 
+    let client = &client.patient();
     let mut uploader = Uploader::new(client, &options.repo, options.dry_run);
     let mut entries = Vec::with_capacity(scanned.len());
     let mut stats = Stats::default();
@@ -211,17 +213,19 @@ pub fn backup(
     Ok(BackupOutcome { summary, warnings })
 }
 
-/// Confirms every chunk a snapshot needs is still on the server.
+/// Has the server read every chunk a snapshot needs, and returns the hashes of
+/// those that are missing or damaged.
 pub fn verify(client: &Client, snapshot: &Snapshot) -> Result<Vec<String>> {
     let mut hashes: Vec<String> = snapshot.chunk_hashes().map(str::to_string).collect();
     hashes.sort_unstable();
     hashes.dedup();
 
-    let mut missing = Vec::new();
-    for batch in hashes.chunks(1024) {
-        missing.extend(client.missing_chunks(&snapshot.repo, batch)?);
+    let client = client.patient();
+    let mut bad = Vec::new();
+    for batch in hashes.chunks(MAX_CHECKED_CHUNKS) {
+        bad.extend(client.check_chunks(&snapshot.repo, batch)?);
     }
-    Ok(missing)
+    Ok(bad)
 }
 
 /// Backing up a single file is really "back up its parent, with one entry".
