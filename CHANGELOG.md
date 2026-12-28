@@ -8,30 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.2] — 2026-12-27
+## [0.1.2] — 2026-12-28
 
-### Added
-
-- Packages for the server, `easybackup-server`, as `.deb` and `.rpm` for x86_64 and arm64.
-- Installing the server package starts it as a service, under an account of its own.
-- `easybackup verify` has the server read the data, and finds what is damaged as well as what is missing.
-- A backup or restore waits up to 5 minutes for a server that restarts, instead of failing within a second.
-
-### Changed
-
-- The server makes sure that new data is on the disk before a backup counts as done; a first backup of many small files takes longer.
-- The service keeps its data directory, `/var/lib/easybackup`, readable by itself and root only.
-- The README covers installing and using EasyBackup, and no longer how to build it.
-
-### Fixed
-
-- A chunk damaged on the server's disk was never replaced, so later backups of the same file could not be restored either.
-- A power cut on the server could leave empty chunks that looked stored.
-- Cleanup could delete the data of a snapshot whose index entry was lost; such a snapshot was also missing from the lists.
-- A full disk on the server is reported as such, instead of as an internal error.
-- Installing the client no longer prints `Unit easybackup-agent.service not found`.
-
-## [0.1.1] — 2026-12-27
+Includes everything meant for 0.1.1, which was never released.
 
 ### Security
 
@@ -46,14 +25,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Packages for the server, `easybackup-server`, as `.deb` and `.rpm` for x86_64 and arm64.
+- Installing the server package starts it as a service, under an account of its own.
+- `easybackup verify` has the server read the data, and finds what is damaged as well as what is missing.
+- A backup or restore waits up to 5 minutes for a server that restarts, instead of failing within a second.
 - `cargo audit` runs on every push and every week, and a release is only built when it passes.
 - Release notes, with a line for each change.
 - The README explains how to install from the package repository at repo.easysys.io.
 
 ### Changed
 
+- The server makes sure that new data is on the disk before a backup counts as done; a first backup of many small files takes longer.
+- The service keeps its data directory, `/var/lib/easybackup`, readable by itself and root only.
+- The README covers installing and using EasyBackup, and no longer how to build it.
 - `cargo clippy` must pass on Linux, macOS and Windows before a release is built.
 - Replaced withdrawn versions of `clipboard-win`, `pin-project-lite` and `serde`.
+
+### Fixed
+
+- A chunk damaged on the server's disk was never replaced, so later backups of the same file could not be restored either.
+- A power cut on the server could leave empty chunks that looked stored.
+- Cleanup could delete the data of a snapshot whose index entry was lost; such a snapshot was also missing from the lists.
+- A full disk on the server is reported as such, instead of as an internal error.
+- Installing the client no longer prints `Unit easybackup-agent.service not found`.
 
 ## [0.1.0] — 2026-12-27
 
@@ -73,6 +67,5 @@ The first release.
 - Installers for 64-bit Windows, macOS (Apple silicon and Intel) and Linux (`.deb` and `.rpm`, x86_64 and arm64).
 
 [Unreleased]: https://github.com/easysysio/EasyBackup/compare/v0.1.2...HEAD
-[0.1.2]: https://github.com/easysysio/EasyBackup/compare/v0.1.1...v0.1.2
-[0.1.1]: https://github.com/easysysio/EasyBackup/compare/v0.1.0...v0.1.1
+[0.1.2]: https://github.com/easysysio/EasyBackup/compare/v0.1.0...v0.1.2
 [0.1.0]: https://github.com/easysysio/EasyBackup/releases/tag/v0.1.0
