@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] — 2026-12-29
+
 ### Added
 
 - The web page warns about machines that stopped backing up: after two days, or as many as administrators choose for each.
@@ -21,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Do not go back to an older server after this one has stored backups: it cannot restore compressed ones. Updating again brings them back.
 - Cleaned up the web page and the build scripts where SonarQube suggested it.
 - SonarQube analyses every push to `main`.
 
@@ -88,6 +91,7 @@ The first release.
 - A web page for browsing backups, downloading files, and managing users and machines.
 - Installers for 64-bit Windows, macOS (Apple silicon and Intel) and Linux (`.deb` and `.rpm`, x86_64 and arm64).
 
-[Unreleased]: https://github.com/easysysio/EasyBackup/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/easysysio/EasyBackup/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/easysysio/EasyBackup/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/easysysio/EasyBackup/compare/v0.1.0...v0.1.2
 [0.1.0]: https://github.com/easysysio/EasyBackup/releases/tag/v0.1.0
