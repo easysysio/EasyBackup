@@ -1277,3 +1277,43 @@ fn machines_that_stop_backing_up_are_shown_as_late() {
     assert_eq!(set(TOKEN, "laptop", 8), 204);
     assert_eq!(laptop()["late"], true);
 }
+
+/// Refusing before reading it all closes the connection on a client that is
+/// still sending, which then sees a broken connection instead of the reason.
+#[test]
+fn a_client_that_is_still_sending_learns_why_it_is_refused() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let server = TestServer::start();
+    let machine = server.auth.credentials.add_client("laptop", "laptop", None).expect("client").1;
+    let chunk = format!("/v1/chunks/{}", "0".repeat(64));
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(100));
+
+    for (method, path, token, length, status) in [
+        ("PUT", chunk.as_str(), "revoked", 4 * 1024 * 1024, 401),
+        ("POST", "/v1/repos/other/chunks/missing", machine.as_str(), 4 * 1024 * 1024, 403),
+        ("PUT", "/v1/retention", machine.as_str(), 200, 403),
+        ("POST", "/v1/users", machine.as_str(), 200, 403),
+        ("POST", "/v1/nothing", TOKEN, 200, 404),
+    ] {
+        let what = format!("{method} {path}");
+        let mut connection = std::net::TcpStream::connect(server.address).expect("connect");
+        connection.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n",
+            server.address
+        );
+        connection.write_all(head.as_bytes()).expect("head");
+        for half in vec![b' '; length].chunks(length / 2) {
+            pause();
+            connection.write_all(half).unwrap_or_else(|e| panic!("{what}: cut off: {e}"));
+        }
+        pause();
+        let mut line = String::new();
+        BufReader::new(connection)
+            .read_line(&mut line)
+            .unwrap_or_else(|e| panic!("{what}: no answer: {e}"));
+        assert!(line.starts_with(&format!("HTTP/1.1 {status} ")), "{what}: {line:?}");
+    }
+}

@@ -24,6 +24,7 @@ use easybackup_core::protocol::{
 
 use crate::auth::{Auth, Principal, Refusal, SESSION_COOKIE, SignInError};
 use crate::credentials::{CredentialError, User};
+use crate::refusal;
 use crate::store::{Store, StoreError};
 
 /// Manifests of very large trees are big, but not unbounded.
@@ -114,7 +115,9 @@ pub fn router(state: AppState) -> Router {
         router = router.route("/", get(web_disabled));
     }
 
-    router.with_state(state)
+    // Outermost, so that it hears of refusals by any of the above.
+    let hear_out = middleware::from_fn_with_state(state.max_chunk_bytes, refusal::hear_out);
+    router.layer(hear_out).with_state(state)
 }
 
 /// Identifies the caller, and keeps clients and people inside their own
