@@ -14,7 +14,7 @@ cd "$(dirname "$0")/../.."
 version="$(packaging/version.sh)"
 id=io.easysys.easybackup
 minimum=11.0
-if [ $# -eq 2 ]; then
+if [[ $# -eq 2 ]]; then
   binaries=("$1" "$2")
 else
   export MACOSX_DEPLOYMENT_TARGET="$minimum"
@@ -56,7 +56,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
   codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$app"
 else
   codesign --force --sign - "$app"
@@ -83,7 +83,7 @@ cat > "$work/distribution.xml" <<XML
 XML
 package="dist/EasyBackup-$version-macos.pkg"
 sign=()
-if [ -n "${INSTALLER_IDENTITY:-}" ]; then sign=(--sign "$INSTALLER_IDENTITY"); fi
+if [[ -n "${INSTALLER_IDENTITY:-}" ]]; then sign=(--sign "$INSTALLER_IDENTITY"); fi
 productbuild --distribution "$work/distribution.xml" --package-path "$work" \
   ${sign[@]+"${sign[@]}"} "$package" > /dev/null
 echo "$package"

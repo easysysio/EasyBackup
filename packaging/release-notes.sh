@@ -11,7 +11,7 @@ notes="$(awk -v heading="## [$version]" '
   found && (/^## \[/ || /^\[.*\]: /) { exit }
   found { print }
 ' CHANGELOG.md)"
-if [ -z "${notes//[[:space:]]/}" ]; then
+if [[ -z "${notes//[[:space:]]/}" ]]; then
   echo "CHANGELOG.md says nothing about $version" >&2
   exit 1
 fi

@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- The build uses the exact code of each GitHub action that was checked, rather than whatever its version tag points to.
+
+### Changed
+
+- Cleaned up the web page and the build scripts where SonarQube suggested it.
+- SonarQube analyses every push to `main`.
+
 ## [0.1.2] — 2026-12-28
 
 Includes everything meant for 0.1.1, which was never released.

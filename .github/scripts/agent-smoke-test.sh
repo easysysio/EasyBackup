@@ -10,11 +10,11 @@ bin="$PWD/target/debug"
 work="$(mktemp -d)"
 # Linux runners have no user session for systemd, so test the system service
 # there, which is what registering uses unless told otherwise.
-if [ -n "${CLIENT:-}" ]; then
+if [[ -n "${CLIENT:-}" ]]; then
   client=(sudo "$CLIENT")
   # GitHub's Windows machines run everything as an administrator already.
-  if [ "${RUNNER_OS:-}" = "Windows" ]; then client=("$CLIENT"); fi
-elif [ "$(uname)" = "Linux" ]; then
+  if [[ "${RUNNER_OS:-}" == "Windows" ]]; then client=("$CLIENT"); fi
+elif [[ "$(uname)" == "Linux" ]]; then
   client=(sudo "$bin/easybackup")
 else
   client=("$bin/easybackup" --config "$work/client/config.json")
@@ -31,7 +31,7 @@ server=$!
 cleanup() {
   "${client[@]}" agent status || true
   "${client[@]}" job list || true
-  if [ -z "${KEEP_AGENT:-}" ]; then "${client[@]}" agent uninstall || true; fi
+  if [[ -z "${KEEP_AGENT:-}" ]]; then "${client[@]}" agent uninstall || true; fi
   kill "$server" || true
 }
 trap cleanup EXIT
@@ -43,7 +43,7 @@ for _ in $(seq 20); do
 done
 "${client[@]}" register https://127.0.0.1:18787 --user admin --password-stdin \
   --fingerprint "$fingerprint" --name ci <<< "$password"
-if [ "$(uname)" = "Linux" ] || { [ "$(uname)" = "Darwin" ] && [ -n "${CLIENT:-}" ]; }; then
+if [[ "$(uname)" == "Linux" ]] || { [[ "$(uname)" == "Darwin" ]] && [[ -n "${CLIENT:-}" ]]; }; then
   sudo test -s /etc/easybackup/config.json
 fi
 "${client[@]}" job add by-hand "$work/files" --schedule manual

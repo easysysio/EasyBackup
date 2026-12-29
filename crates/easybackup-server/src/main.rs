@@ -325,9 +325,9 @@ fn read_password(from_stdin: bool) -> Result<String> {
         std::io::stdin().read_line(&mut line).context("could not read the password")?;
         return Ok(line.trim_end_matches(['\r', '\n']).to_string());
     }
-    let password =
-        rpassword::prompt_password("Password: ").context("could not ask for the password")?;
-    let again = rpassword::prompt_password("Again: ").context("could not ask for the password")?;
+    let ask = |prompt| rpassword::prompt_password(prompt).context("could not ask for the password");
+    let password = ask("Password: ")?;
+    let again = ask("Again: ")?;
     if password != again {
         anyhow::bail!("those are not the same");
     }

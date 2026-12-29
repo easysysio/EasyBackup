@@ -6,6 +6,9 @@ on:
     paths-ignore: ["**.md"]
   pull_request:
 
+# Every action, in all workflows, is pinned to a commit, with its release beside
+# it: a tag can be moved to other code, a commit cannot.
+
 # A newer push replaces the run of an older one, which would only wait for a Mac.
 concurrency:
   group: ci-${{ github.ref }}
@@ -26,14 +29,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - run: cargo test --workspace --all-targets
-      - run: cargo test --workspace --doc
+      - run: cargo test --locked --workspace --all-targets
+      - run: cargo test --locked --workspace --doc
 
       # Each system has code of its own. checks.yml covers Linux.
       - if: runner.os != 'Linux' && !cancelled()
@@ -44,14 +47,14 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
-          cargo build -p easybackup-server -p easybackup
+          cargo build --locked -p easybackup-server -p easybackup
           .github/scripts/agent-smoke-test.sh
 
   format:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
       - run: cargo fmt --all --check

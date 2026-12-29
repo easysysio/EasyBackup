@@ -282,7 +282,10 @@ for (const tab of document.querySelectorAll(".tab")) {
 
 // `stats` covers the whole server, so only administrators get it.
 function renderStats(stats) {
-  const latest = state.repos.map((repo) => repo.latest_snapshot || "").sort().pop();
+  const latest = state.repos.reduce(
+    (newest, repo) => (repo.latest_snapshot > newest ? repo.latest_snapshot : newest),
+    "",
+  );
   const cards = stats
     ? [
         ["Repositories", String(stats.repos)],
@@ -428,12 +431,11 @@ function buildMatcher(pattern) {
   }
 
   const anchored = trimmed.includes("/");
-  const source = trimmed
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*\*/g, "\u0000")
-    .replace(/\*/g, "[^/]*")
-    .replace(/\u0000/g, ".*")
-    .replace(/\?/g, "[^/]");
+  const wildcards = { "**": ".*", "*": "[^/]*", "?": "[^/]" };
+  const source = trimmed.replace(
+    /\*\*|[*?.+^${}()|[\]\\]/g,
+    (found) => wildcards[found] ?? `\\${found}`,
+  );
 
   let regexp;
   try {
@@ -838,4 +840,4 @@ async function boot() {
   }
 }
 
-boot();
+boot().catch((error) => toast(error.message, true));
