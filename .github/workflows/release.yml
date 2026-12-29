@@ -11,13 +11,10 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
-  # Clippy and the audit, before anything is built. The push to main has already
-  # run clippy on every system, so only tag a commit whose checks have passed.
-  # Once more on Linux is enough here, without waiting for another Mac.
+  # Clippy and the audit, before anything is built. The tests are not repeated
+  # here, so only tag a commit whose CI has passed.
   checks:
     uses: ./.github/workflows/checks.yml
-    with:
-      clippy-on: '["ubuntu-latest"]'
 
   version:
     runs-on: ubuntu-latest
@@ -45,11 +42,10 @@ jobs:
       matrix:
         include:
           # Few on purpose, until these have proven themselves. The client has a
-          # window on Windows and macOS, and commands only on Linux.
+          # window on Windows and macOS, and commands only on Linux. The Mac has
+          # a job of its own, below.
           - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: macos-latest,     target: aarch64-apple-darwin }
-          - { os: macos-latest,     target: x86_64-apple-darwin }
           - { os: windows-latest,   target: x86_64-pc-windows-msvc }
     steps:
       - uses: actions/checkout@v5
@@ -181,25 +177,35 @@ jobs:
             test ! -e /usr/bin/easybackup
             test ! -e /usr/bin/easybackup-server'
 
+  # Everything for the Mac in one job, as GitHub is often short of Macs.
   macos:
-    name: Mac installer
-    needs: build
+    name: Mac programs and installer
+    needs: [version, checks]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          pattern: easybackup-*-apple-darwin
-          path: in
-          merge-multiple: true
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
       - name: Build
         run: |
-          for archive in in/*.tar.gz; do tar -xzf "$archive" -C in; done
-          packaging/macos/build.sh in/*-aarch64-apple-darwin/easybackup in/*-x86_64-apple-darwin/easybackup
+          cargo build --release --locked -p easybackup-server -p easybackup \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Package
+        run: |
+          mkdir -p dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            name="easybackup-${{ needs.version.outputs.version }}-$target"
+            mkdir "dist/$name"
+            cp README.md LICENSE target/$target/release/{easybackup-server,easybackup} "dist/$name/"
+            tar -czf "dist/$name.tar.gz" -C dist "$name"
+          done
+          packaging/macos/build.sh target/{aarch64,x86_64}-apple-darwin/release/easybackup
       - name: Install and use
         run: |
           mkdir -p target/debug
-          cp in/*-aarch64-apple-darwin/easybackup-server target/debug/
+          cp target/aarch64-apple-darwin/release/easybackup-server target/debug/
           sudo installer -pkg dist/*.pkg -target /
           test "$(stat -f %Su /Applications/EasyBackup.app/Contents/MacOS/easybackup)" = root
           KEEP_AGENT=1 CLIENT=/usr/local/bin/easybackup .github/scripts/agent-smoke-test.sh
@@ -209,7 +215,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: installer-macos
-          path: dist/*.pkg
+          path: |
+            dist/*.pkg
+            dist/*.tar.gz
 
   windows:
     name: Windows installer
