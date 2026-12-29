@@ -53,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The command that the web page shows for a new machine works on the machine-wide settings.
 - Installing the server package restarts a server that was running already, and installing it again after removing it starts it.
 - Cancelling an upgrade on Windows starts the agent again.
+- The server can create accounts and its certificate in a directory that it may write to but does not own, such as a network share.
 - A client that is refused while it is still sending, for example because its token was revoked, is told why. It could see a broken connection instead, and keep trying for minutes.
 
 ## [0.1.3] — 2026-12-29

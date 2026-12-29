@@ -467,7 +467,14 @@ pub(crate) fn own_like(path: &Path, reference: &Path) -> std::io::Result<()> {
     if have.uid() == want.uid() {
         return Ok(());
     }
-    chown(path, Some(want.uid()), Some(want.gid()))
+    match chown(path, Some(want.uid()), Some(want.gid())) {
+        // Only root can give files away. Anybody else is the server itself, or
+        // works for it, in a directory that it may use but does not own.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && have.uid() != 0 => {
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 #[cfg(not(unix))]
@@ -480,6 +487,15 @@ mod tests {
     use super::*;
 
     const PASSWORD: &str = "correct horse battery";
+
+    /// A network share, say, or a directory shared through a group.
+    #[cfg(unix)]
+    #[test]
+    fn a_data_directory_may_belong_to_somebody_else() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // Root's, and tests do not run as root.
+        own_like(file.path(), Path::new("/")).unwrap();
+    }
 
     #[test]
     fn passwords_are_checked_and_never_stored() {
