@@ -4,5 +4,8 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-# Settings come from ~/.config/easybackup/config.json; see `easybackup config set`.
-ExecStart=/usr/local/bin/easybackup backup %h --quiet --tag nightly
+# Named, because without it the settings of the whole machine would be used, which
+# only root can read. Create them with
+#   easybackup --config ~/.config/easybackup/config.json register <server>
+ExecStart=/usr/bin/easybackup --config %h/.config/easybackup/config.json \
+    backup %h --quiet --tag nightly

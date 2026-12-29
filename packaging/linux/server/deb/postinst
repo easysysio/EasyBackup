@@ -1,8 +1,11 @@
 #!/bin/sh
 set -e
-# The second argument is the version that was installed before, if any.
+# The second argument is the version that was installed before, if any. It is also
+# there after `apt remove`, which switched the server off: see prerm.
+removed=/var/lib/easybackup-server.removed
 if [ "$1" = "configure" ]; then
-    if [ -z "$2" ]; then
+    if [ -z "$2" ] || [ -e "$removed" ]; then
+        rm -f "$removed"
         /usr/lib/easybackup-server/post-install first
     else
         /usr/lib/easybackup-server/post-install upgrade

@@ -28,7 +28,11 @@ Only some of the files:
 sudo easybackup restore <id> --target ~/restored --include '*.pdf'
 ```
 
-- Existing files are left alone. `--force` replaces them.
+- Existing files are left alone. `--force` replaces them, each one only when the
+  stored one has arrived whole.
+- `--include` takes [patterns](schedules.md#leaving-files-out). Naming a directory
+  restores everything in it.
+- If something could not be restored, the command says what, and fails.
 - Permissions and modification times come back too, unless you add `--no-metadata`.
   [What a snapshot records](limitations.md#what-a-snapshot-records) lists what
   does not.

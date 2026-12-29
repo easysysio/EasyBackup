@@ -47,6 +47,10 @@ jobs:
           - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
           - { os: windows-latest,   target: x86_64-pc-windows-msvc }
+    env:
+      # Without this, the programs need Microsoft's Visual C++ runtime, which a
+      # fresh Windows does not have. Only that one target reads the variable.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
@@ -79,6 +83,9 @@ jobs:
           for binary in easybackup-server easybackup; do
             path="target/${{ matrix.target }}/release/${binary}${suffix}"
             if [ -f "$path" ]; then cp "$path" "dist/$name/"; fi
+            if grep -aqi "vcruntime140" "$path"; then
+              echo "::warning::$binary seems to need the Visual C++ runtime"
+            fi
           done
           cp README.md LICENSE "dist/$name/"
           cd dist

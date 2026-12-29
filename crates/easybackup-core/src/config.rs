@@ -114,7 +114,13 @@ impl ClientConfig {
     /// Exactly what the file says, for editing it: environment overrides are
     /// temporary and must not end up being saved.
     pub fn stored_at(path: &Path) -> Result<Self> {
-        if path.exists() { Self::load_from(path) } else { Ok(Self::default()) }
+        match Self::load_from(path) {
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Self::default())
+            }
+            // Not being allowed to read it is something to tell people.
+            result => result,
+        }
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -303,24 +309,136 @@ fn require_administrator_for(_path: &Path) -> Result<()> {
 
 /// `%ProgramData%` lets every user read what is in it and create files there,
 /// so the machine-wide directory has to drop the permissions it inherits.
+///
+/// Somebody may also have made it before EasyBackup did. As its owner they
+/// could always let themselves back in, so ownership is taken away too, of the
+/// directory and of the files that are in it.
 #[cfg(windows)]
 fn restrict_to_administrators(dir: &Path) -> Result<()> {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let output = crate::util::background_command(PathBuf::from(root).join("System32\\icacls.exe"))
-        .arg(dir)
-        .args(["/inheritance:r", "/grant:r"])
-        // Well-known SIDs, since the names are translated: SYSTEM, Administrators.
-        .args(["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"])
-        .output()
-        .path_context("restrict access to", dir)?;
-    if output.status.success() {
-        return Ok(());
+    let is_link = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    };
+    if is_link(dir) {
+        return Err(Error::Config(format!(
+            "{} is a link to another place; remove it and try again",
+            dir.display()
+        )));
     }
-    Err(Error::Config(format!(
-        "could not restrict {} to administrators: {}",
-        dir.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    )))
+    // Owner: Administrators. Full access for SYSTEM and Administrators, nothing
+    // inherited from above, and passed on to what is created in the directory.
+    acl::apply(dir, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+        .path_context("restrict access to", dir)?;
+    for entry in std::fs::read_dir(dir).path_context("read", dir)?.flatten() {
+        let path = entry.path();
+        if path.is_file() && !is_link(&path) {
+            acl::apply(&path, "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")
+                .path_context("restrict access to", &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Setting the owner and permissions of a file in one step, for which Windows
+/// has no command that leaves nothing of the old ones.
+#[cfg(windows)]
+mod acl {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: i32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x4;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorOwner(
+            descriptor: *mut c_void,
+            owner: *mut *mut c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            descriptor: *mut c_void,
+            present: *mut i32,
+            dacl: *mut *mut c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            name: *const u16,
+            kind: i32,
+            what: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    /// Replaces the owner and the access list with those that `sddl` describes.
+    pub fn apply(path: &Path, sddl: &str) -> std::io::Result<()> {
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let text: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut descriptor = null_mut();
+        // SAFETY: `text` ends in a zero, and `descriptor` is set on success.
+        let parsed = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        };
+        if parsed == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let (mut owner, mut dacl) = (null_mut(), null_mut());
+        let (mut present, mut defaulted) = (0, 0);
+        // SAFETY: `descriptor` is valid until it is freed below, and the two
+        // pointers taken from it are not used after that.
+        let result = unsafe {
+            let found = GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted) != 0
+                && GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+                    != 0;
+            // An access list that is missing would mean access for everybody.
+            if !found || present == 0 || owner.is_null() || dacl.is_null() {
+                Err(std::io::Error::other("could not build the access list"))
+            } else {
+                let what = OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION;
+                match SetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    what,
+                    owner,
+                    null_mut(),
+                    dacl,
+                    null_mut(),
+                ) {
+                    0 => Ok(()),
+                    code => Err(std::io::Error::from_raw_os_error(code as i32)),
+                }
+            }
+        };
+        // SAFETY: Windows allocated it above, and nothing refers to it any more.
+        unsafe { LocalFree(descriptor) };
+        result
+    }
 }
 
 /// On Unix the system directories are already writable by root only.
@@ -394,6 +512,21 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_file_that_may_not_be_read_is_not_taken_for_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        assert_eq!(ClientConfig::stored_at(&path).unwrap(), ClientConfig::default());
+        let allow = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(dir.path(), allow(0o000)).unwrap();
+        // Root may read everything.
+        let refused = std::fs::read_dir(dir.path()).is_err();
+        assert_eq!(ClientConfig::stored_at(&path).is_err(), refused);
+        std::fs::set_permissions(dir.path(), allow(0o700)).unwrap();
     }
 
     #[test]

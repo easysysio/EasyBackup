@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -168,6 +168,8 @@ pub struct Auth {
     allow_anonymous: bool,
     sessions: Mutex<HashMap<String, Session>>,
     attempts: Mutex<HashMap<IpAddr, Attempts>>,
+    /// Where the backups are.
+    repos: PathBuf,
     checks: tokio::sync::Semaphore,
     last_seen: Mutex<LastSeen>,
 }
@@ -199,6 +201,7 @@ impl Auth {
             allow_anonymous,
             sessions: Mutex::default(),
             attempts: Mutex::default(),
+            repos: data.join("repos"),
             checks: tokio::sync::Semaphore::new(PARALLEL_CHECKS),
             last_seen: Mutex::new(LastSeen { times, written: None }),
         }
@@ -212,9 +215,26 @@ impl Auth {
     }
 
     /// True on a new server, where whoever comes first creates the administrator
-    /// account. Once anybody has a user, client or token it is in use, and must
-    /// not be there for the taking.
+    /// account. Once anybody has a user, client or token, or there are backups,
+    /// it is in use, and must not be there for the taking.
     pub fn needs_setup(&self) -> bool {
+        self.is_nobodys() && !self.has_backups()
+    }
+
+    /// True when there are backups and nobody who can get at them. Then the
+    /// first account has to be made on the server itself.
+    pub fn is_orphaned(&self) -> bool {
+        self.is_nobodys() && self.has_backups()
+    }
+
+    fn has_backups(&self) -> bool {
+        match std::fs::read_dir(&self.repos) {
+            Ok(entries) => entries.flatten().any(|entry| entry.path().is_dir()),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
+    fn is_nobodys(&self) -> bool {
         !self.allow_anonymous
             && self.full_access.is_empty()
             && self.credentials.current().is_ok_and(|credentials| credentials.is_empty())
@@ -309,7 +329,11 @@ impl Auth {
         drop(permit);
 
         let user = user.filter(|_| correct).ok_or(SignInError::WrongPassword)?;
-        locked(&self.attempts).remove(&attempt_key(address));
+        // Only this one did not count: somebody with an account must not get
+        // endless attempts at another by signing in as themselves in between.
+        if let Some(attempts) = locked(&self.attempts).get_mut(&attempt_key(address)) {
+            attempts.count = attempts.count.saturating_sub(1);
+        }
         Ok(user)
     }
 

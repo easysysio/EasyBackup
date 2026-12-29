@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{
@@ -15,20 +16,21 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router, middleware};
 use easybackup_core::manifest::{EntryKind, PROTOCOL_VERSION, Snapshot, SnapshotSummary};
 use easybackup_core::protocol::{
-    ChangePasswordRequest, ClientInfo, ErrorBody, GcReport, Identity, MAX_CHECKED_CHUNKS,
-    MissingChunksRequest, MissingChunksResponse, NewClientRequest, NewClientResponse,
-    NewUserRequest, RegisterRequest, RepoInfo, RetentionPreview, RetentionRules, ServerInfo,
-    ServerSettings, ServerStats, SetLateAfterRequest, SetOwnerRequest, SetPasswordRequest,
-    SignInRequest, UserInfo,
+    ChangePasswordRequest, ClientInfo, ErrorBody, GcReport, Identity, MAX_ASKED_CHUNKS,
+    MAX_CHECKED_CHUNKS, MAX_MANIFEST_BYTES, MissingChunksRequest, MissingChunksResponse,
+    NewClientRequest, NewClientResponse, NewUserRequest, RegisterRequest, RepoInfo,
+    RetentionPreview, RetentionRules, ServerInfo, ServerSettings, ServerStats, SetLateAfterRequest,
+    SetOwnerRequest, SetPasswordRequest, SignInRequest, UserInfo,
 };
+use tower_http::timeout::RequestBodyTimeoutLayer;
 
 use crate::auth::{Auth, Principal, Refusal, SESSION_COOKIE, SignInError};
 use crate::credentials::{CredentialError, User};
 use crate::refusal;
 use crate::store::{Store, StoreError};
 
-/// Manifests of very large trees are big, but not unbounded.
-const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+/// How long to wait for the next part of a request. Whole ones may take longer.
+const REQUEST_PATIENCE: Duration = Duration::from_secs(120);
 /// Names and passwords are not.
 const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
 
@@ -116,8 +118,9 @@ pub fn router(state: AppState) -> Router {
     }
 
     // Outermost, so that it hears of refusals by any of the above.
-    let hear_out = middleware::from_fn_with_state(state.max_chunk_bytes, refusal::hear_out);
-    router.layer(hear_out).with_state(state)
+    let largest = state.max_chunk_bytes.max(MAX_MANIFEST_BYTES);
+    let hear_out = middleware::from_fn_with_state(largest, refusal::hear_out);
+    router.layer(hear_out).layer(RequestBodyTimeoutLayer::new(REQUEST_PATIENCE)).with_state(state)
 }
 
 /// Identifies the caller, and keeps clients and people inside their own
@@ -592,7 +595,8 @@ async fn set_owner(
     let owner = request.owner.clone();
     off_thread(move || {
         let used = auth.credentials.current()?.clients.iter().any(|client| client.repo == name);
-        if !used && !store.has_repo(&name)? {
+        let owned = auth.credentials.current()?.owner(&name).is_some();
+        if !used && !owned && !store.has_repo(&name)? {
             return Err(StoreError::NotFound(format!("repository `{name}`")).into());
         }
         Ok::<_, ApiError>(auth.credentials.set_owner(&name, owner.as_deref())?)
@@ -650,7 +654,7 @@ async fn missing_chunks(
     Path(repo): Path<String>,
     Json(request): Json<MissingChunksRequest>,
 ) -> Result<Json<MissingChunksResponse>, ApiError> {
-    ask_store(state, repo, request, 10_000, Store::missing_chunks).await
+    ask_store(state, repo, request, MAX_ASKED_CHUNKS, Store::missing_chunks).await
 }
 
 /// Like [`missing_chunks`], but reads each one: also names those that are damaged.
@@ -750,20 +754,23 @@ async fn download_file(
     // Chunks are read on a blocking thread and handed over one at a time, so
     // downloading a 50 GiB file costs a couple of chunks of memory, not 50 GiB.
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(2);
-    tokio::task::spawn_blocking(move || {
+    tokio::spawn(async move {
         for hash in chunks {
-            match store.get_chunk(&hash) {
-                Ok(data) => {
-                    // A closed receiver means the client hung up.
-                    if sender.blocking_send(Ok(data)).is_err() {
-                        return;
-                    }
-                }
-                Err(error) => {
-                    tracing::error!(%error, "could not read a chunk while streaming a file");
-                    let _ = sender.blocking_send(Err(std::io::Error::other(error.to_string())));
-                    return;
-                }
+            let store = store.clone();
+            // Only for the reading: there are not many of these threads, and a
+            // client that stops halfway must not keep one.
+            let chunk = tokio::task::spawn_blocking(move || store.get_chunk(&hash)).await;
+            let chunk = match chunk {
+                Ok(chunk) => chunk.map_err(|error| std::io::Error::other(error.to_string())),
+                Err(error) => Err(std::io::Error::other(error)),
+            };
+            let failed = chunk.is_err();
+            if let Err(error) = &chunk {
+                tracing::error!(%error, "could not read a chunk while streaming a file");
+            }
+            // An error means the client hung up, or takes nothing any more.
+            if sender.send_timeout(chunk, DOWNLOAD_PATIENCE).await.is_err() || failed {
+                return;
             }
         }
     });
@@ -779,6 +786,9 @@ async fn download_file(
     )
         .into_response())
 }
+
+/// How long a download waits for the client to take the next part.
+const DOWNLOAD_PATIENCE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(serde::Deserialize)]
 struct FileQuery {

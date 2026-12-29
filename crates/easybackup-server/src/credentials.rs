@@ -461,7 +461,7 @@ pub fn verify_password(user: Option<&User>, password: &str) -> bool {
 /// Gives a file the owner of the data directory, for when root runs the
 /// management commands on behalf of a server that has its own account.
 #[cfg(unix)]
-fn own_like(path: &Path, reference: &Path) -> std::io::Result<()> {
+pub(crate) fn own_like(path: &Path, reference: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, chown};
     let (have, want) = (std::fs::metadata(path)?, std::fs::metadata(reference)?);
     if have.uid() == want.uid() {
@@ -471,7 +471,7 @@ fn own_like(path: &Path, reference: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn own_like(_path: &Path, _reference: &Path) -> std::io::Result<()> {
+pub(crate) fn own_like(_path: &Path, _reference: &Path) -> std::io::Result<()> {
     Ok(())
 }
 

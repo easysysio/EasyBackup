@@ -248,6 +248,7 @@ struct SnapshotRef {
 }
 
 fn main() -> ExitCode {
+    quit_when_nobody_listens();
     let cli = Cli::parse();
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -266,6 +267,19 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `easybackup ls latest | head` closes our output early, which is no reason for
+/// Rust's report of a crash.
+fn quit_when_nobody_listens() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let message = panic.payload().downcast_ref::<String>();
+        if message.is_some_and(|message| message.starts_with("failed printing to std")) {
+            std::process::exit(1);
+        }
+        report(panic);
+    }));
 }
 
 /// Whether a command failed because the machine-wide config file is off limits.
@@ -452,7 +466,12 @@ fn trust(cli: &Cli, expected: Option<Fingerprint>) -> Result<()> {
                 println!("previously   {previous}");
             }
             println!("Compare it with `easybackup-server --fingerprint` on the server.");
-            if !confirm("Is it the same?", cli.global.yes)? {
+            // The token and the files go to whoever holds this certificate, so
+            // `--yes` is not enough to accept it.
+            if !std::io::stdin().is_terminal() {
+                bail!("pass --fingerprint to confirm the server's certificate");
+            }
+            if !confirm("Is it the same?", false)? {
                 println!("cancelled — nothing was changed");
                 return Ok(());
             }
@@ -550,9 +569,9 @@ fn snapshots(cli: &Cli, args: &SnapshotsArgs) -> Result<()> {
                 s.stats.files.to_string(),
                 format_bytes(s.stats.total_bytes),
                 if s.tags.is_empty() {
-                    s.root.clone()
+                    s.source()
                 } else {
-                    format!("{} [{}]", s.root, s.tags.join(","))
+                    format!("{} [{}]", s.source(), s.tags.join(","))
                 },
             ]
         })
@@ -570,8 +589,11 @@ fn list_snapshot(cli: &Cli, args: &LsArgs) -> Result<()> {
     let entries: Vec<_> = snapshot
         .entries
         .iter()
-        .filter(|entry| include.is_empty() || include.matches(&entry.path))
+        .filter(|entry| include.is_empty() || include.covers(&entry.path))
         .collect();
+    if entries.is_empty() && !include.is_empty() && !args.json {
+        bail!("nothing in snapshot {} matches", snapshot.id);
+    }
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&entries)?);
@@ -787,6 +809,9 @@ fn run_restore(cli: &Cli, args: &RestoreArgs) -> Result<()> {
             "  {} entries already existed and were left alone (use --force to replace them)",
             outcome.skipped
         );
+    }
+    if outcome.failed > 0 {
+        bail!("{} entries could not be restored, see the warnings above", outcome.failed);
     }
     Ok(())
 }

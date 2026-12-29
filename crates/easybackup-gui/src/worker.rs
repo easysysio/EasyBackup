@@ -4,6 +4,7 @@
 //! back through a channel. The UI thread only ever drains that channel, which
 //! keeps the window responsive while a multi-gigabyte backup is running.
 
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread;
 
@@ -32,7 +33,7 @@ pub enum Job {
     },
     Backup(Box<BackupOptions>),
     Restore {
-        snapshot: Box<Snapshot>,
+        snapshot: Arc<Snapshot>,
         options: Box<RestoreOptions>,
     },
     Forget {

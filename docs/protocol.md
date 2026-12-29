@@ -101,7 +101,7 @@ a snapshot's id, which the server assigns, and not by `created_at`.
 
 At most 10 000 hashes may be asked about in one `chunks/missing` call. Chunk
 uploads are limited to the server's `max_chunk_bytes` (8 MiB by default, reported
-by `/v1/info`); manifests to 256 MiB.
+by `/v1/info`); manifests to 512 MiB.
 
 `GET .../file` names an entry with a `path` query parameter, matched against the
 manifest — it is never turned into a filesystem path. It answers `400` for
@@ -115,7 +115,8 @@ The server also serves its web interface at `/`, with `/app.js` and
 `/styles.css`. Those three are the only non-`/v1` paths, they are unauthenticated
 (the page holds no data of its own), and `--no-web` removes them.
 
-Failures always carry `{"error": "<human readable>"}`. Storing a snapshot that refers to chunks the
+Failures carry `{"error": "<human readable>"}`, except those found before a request is
+understood, such as a body that is not valid JSON, which are plain text. Storing a snapshot that refers to chunks the
 server does not hold answers `409`; upload them and try again. A chunk that turns
 out to be damaged on the server's disk answers `410`, and is missing from then on,
 so that the next backup uploads it again. `507` means that the server's disk is
@@ -130,11 +131,13 @@ full.
    chunks the server names. Remember which hashes the server has confirmed so
    the same chunk is never asked about twice in one run.
 4. `POST .../snapshots` with the manifest. The server assigns the id, so send
-   `"id": ""`.
+   `"id": ""`. Sending exactly the same manifest again within 12 hours, because the
+   answer was lost, returns the snapshot that is there instead of storing another.
 
 Chunks may be uploaded long before the manifest that references them. Garbage
 collection spares any chunk that was uploaded, or that `chunks/missing` reported
-as present, in the last 18 hours or more, so a backup still in progress is safe.
+as present, in the last 18 hours or more. A backup that takes longer has to ask about
+its chunks again every few hours, and be ready for a `409` in the end.
 
 ## Restoring
 
@@ -144,8 +147,9 @@ as present, in the last 18 hours or more, so a backup still in progress is safe.
    chunk against the address you asked for** before writing it.
 4. **Validate every manifest path** before touching the filesystem: reject
    absolute paths, `..`, empty segments, and anything that would resolve outside
-   the restore target. The manifest is data from the server, not a trusted
-   instruction.
+   the restore target. Do not write through symlinks either, whether they were there
+   before or came with the snapshot. The manifest is data from the server, not a
+   trusted instruction.
 
 ## Chunking
 

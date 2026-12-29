@@ -54,6 +54,9 @@ pub struct Stats {
     pub unique_chunks: u64,
     /// Chunk bytes actually sent to the server (the rest were deduplicated).
     pub uploaded_bytes: u64,
+    /// What could not be read, and so is not in the snapshot.
+    #[serde(default)]
+    pub skipped: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +67,9 @@ pub struct Snapshot {
     pub hostname: String,
     /// The directory that was backed up, as written on the source machine.
     pub root: String,
+    /// Set when only this one file in `root` was backed up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// RFC 3339 timestamp.
     pub created_at: String,
     #[serde(default)]
@@ -80,13 +86,33 @@ fn default_protocol() -> u32 {
     PROTOCOL_VERSION
 }
 
+impl SnapshotSummary {
+    /// What was backed up, for people to read.
+    pub fn source(&self) -> String {
+        source(&self.root, self.file.as_deref())
+    }
+}
+
+fn source(root: &str, file: Option<&str>) -> String {
+    let Some(file) = file else { return root.to_string() };
+    // It may be from another system than this one.
+    let separator = if root.contains('\\') && !root.contains('/') { '\\' } else { '/' };
+    format!("{}{separator}{file}", root.trim_end_matches(separator))
+}
+
 impl Snapshot {
+    /// [`SnapshotSummary::source`].
+    pub fn source(&self) -> String {
+        source(&self.root, self.file.as_deref())
+    }
+
     pub fn summary(&self) -> SnapshotSummary {
         SnapshotSummary {
             id: self.id.clone(),
             repo: self.repo.clone(),
             hostname: self.hostname.clone(),
             root: self.root.clone(),
+            file: self.file.clone(),
             created_at: self.created_at.clone(),
             tags: self.tags.clone(),
             stats: self.stats.clone(),
@@ -106,6 +132,9 @@ pub struct SnapshotSummary {
     pub repo: String,
     pub hostname: String,
     pub root: String,
+    /// Set when only this one file in `root` was backed up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     pub created_at: String,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -247,6 +276,7 @@ mod tests {
             repo: "laptop".into(),
             hostname: "host".into(),
             root: "/home/me".into(),
+            file: None,
             created_at: "2026-08-26T10:00:00Z".into(),
             tags: vec!["daily".into()],
             entries: vec![Entry {
@@ -263,5 +293,13 @@ mod tests {
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn a_single_file_is_named_in_full() {
+        assert_eq!(source("/srv", None), "/srv");
+        assert_eq!(source("/srv", Some("a.db")), "/srv/a.db");
+        assert_eq!(source("/", Some("a.db")), "/a.db");
+        assert_eq!(source(r"C:\data", Some("a.db")), r"C:\data\a.db");
     }
 }

@@ -27,7 +27,8 @@
 //! damaged; this way those just do not see them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, TryLockError};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
@@ -67,6 +68,13 @@ const CHUNK_DIRS: [&str; 2] = ["objects", "packed"];
 
 /// More than this many days, weeks or months is a typing mistake.
 const MAX_KEPT: u32 = 1000;
+
+/// How many chunks a cleanup removes before it lets backups go on for a moment.
+const GC_BATCH: usize = 1000;
+
+/// How far back to look for a snapshot that a client sends again because it
+/// never got the answer.
+const RESENT_WITHIN: jiff::SignedDuration = jiff::SignedDuration::from_hours(12);
 
 /// How many files to wait for at once. Journals write them out together.
 const SYNC_THREADS: usize = 16;
@@ -126,6 +134,10 @@ pub struct Store {
     settling: Mutex<()>,
     /// Held while a damaged chunk is set aside.
     damage: Mutex<()>,
+    /// Held while a snapshot is stored, so that the same one is not stored twice.
+    storing: Mutex<()>,
+    /// Held while chunks are collected: two at once would only be in the way.
+    collecting: Mutex<()>,
     settings: Mutex<ServerSettings>,
 }
 
@@ -138,6 +150,63 @@ struct Staged {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Makes sure that this is the only server using a data directory, until the
+/// returned file is dropped. Two would take each other's chunks away.
+///
+/// A new directory is for this account only: it will hold everybody's files.
+pub fn claim(root: &Path) -> Result<Option<File>> {
+    if !root.exists() {
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(io(format!("could not create {}", parent.display())))?;
+        }
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(root).map_err(io(format!("could not create {}", root.display())))?;
+    }
+    let path = root.join("server.lock");
+    let file = match File::options().create(true).truncate(false).write(true).open(&path) {
+        Ok(file) => file,
+        // Restoring needs no writing, so this is no reason not to start.
+        Err(error) if is_full(&error) || error.kind() == ErrorKind::ReadOnlyFilesystem => {
+            tracing::error!(path = %path.display(), %error, "this server cannot store anything");
+            return Ok(None);
+        }
+        Err(source) => return Err(io(format!("could not open {}", path.display()))(source)),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Err(StoreError::Invalid(format!(
+            "another easybackup-server is already using {}",
+            root.display()
+        ))),
+        // Some network file systems have no locks.
+        Err(TryLockError::Error(error)) => {
+            tracing::warn!(path = %path.display(), %error, "cannot tell if another server uses this");
+            Ok(None)
+        }
+    }
+}
+
+fn is_full(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded)
+}
+
+/// Whether the disk itself could not give back what was written to it. Other
+/// failures, such as too many open files, say nothing about the data.
+fn is_media_error(error: &std::io::Error) -> bool {
+    let codes: &[i32] = if cfg!(windows) {
+        &[23, 1117] // ERROR_CRC, ERROR_IO_DEVICE
+    } else if cfg!(target_os = "linux") {
+        &[5, 74, 117] // EIO, EBADMSG, EUCLEAN
+    } else {
+        &[5] // EIO
+    };
+    error.raw_os_error().is_some_and(|code| codes.contains(&code))
 }
 
 impl Store {
@@ -155,6 +224,8 @@ impl Store {
             staged: Mutex::default(),
             settling: Mutex::default(),
             damage: Mutex::default(),
+            storing: Mutex::default(),
+            collecting: Mutex::default(),
             settings: Mutex::default(),
         };
         *lock(&store.settings) = store.read_settings();
@@ -180,7 +251,11 @@ impl Store {
                 let _ = std::fs::remove_file(&path);
             }
         }
-        self.settle()
+        // They stay staged, and restoring works all the same.
+        if let Err(error) = self.settle() {
+            tracing::error!(%error, "could not store chunks from before the start");
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -255,6 +330,9 @@ impl Store {
     }
 
     /// Moves the staged chunks to their place once the disk has them.
+    ///
+    /// One that got lost is forgotten, so that a client sends it again, and does
+    /// not get in the way of everybody else's.
     fn settle(&self) -> Result<()> {
         let _guard = lock(&self.settling);
         let batch: Vec<(String, PathBuf, u64, PathBuf)> = lock(&self.staged)
@@ -279,16 +357,36 @@ impl Store {
         }
 
         at_once(&batch, |(hash, path, size, target)| {
-            File::options()
-                .append(true)
-                .open(path)
-                .and_then(|file| file.sync_all())
-                .and_then(|()| std::fs::rename(path, target))
-                .map_err(io(format!("could not store {}", target.display())))?;
+            let failed = || io(format!("could not store {}", target.display()));
+            let lost = match File::options().append(true).open(path) {
+                Ok(file) => {
+                    // The grace period starts now, not when it was staged.
+                    let _ = file.set_modified(SystemTime::now());
+                    // After a failure the system may have dropped the data, and
+                    // would call a second attempt a success.
+                    file.sync_all().err()
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => Some(error),
+                Err(error) => return Err(failed()(error)),
+            };
+            if lost.is_none() {
+                std::fs::rename(path, target).map_err(failed())?;
+            }
             let mut staged = lock(&self.staged);
             staged.chunks.remove(hash);
             staged.bytes -= size;
-            Ok(())
+            drop(staged);
+            match lost {
+                None => Ok(()),
+                Some(error) => {
+                    let _ = std::fs::remove_file(path);
+                    if is_full(&error) {
+                        return Err(failed()(error));
+                    }
+                    tracing::error!(chunk = hash, %error, "a chunk got lost before it was stored");
+                    Ok(())
+                }
+            }
         })?;
 
         shards.extend(CHUNK_DIRS.map(|dir| self.root.join(dir)));
@@ -385,7 +483,11 @@ impl Store {
                     Some(data) => return Ok(Ok(data)),
                     None => damaged = Some(path),
                 },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(error) if is_media_error(&error) => {
+                    tracing::error!(path = %path.display(), %error, "the disk cannot read a chunk");
+                    damaged = Some(path);
+                }
                 Err(source) => {
                     return Err(io(format!("could not read {}", path.display()))(source));
                 }
@@ -398,16 +500,20 @@ impl Store {
     /// takes it for a good one and does not send it again.
     fn set_aside(&self, hash: &str) -> Result<Vec<u8>> {
         let _guard = lock(&self.damage);
-        // Somebody else may have done it, and a backup replaced it, meanwhile.
-        let path = match self.read_chunk(hash)? {
-            Ok(data) => return Ok(data),
-            Err(path) => path,
-        };
         let aside = self.root.join("damaged").join(hash);
-        std::fs::rename(&path, &aside)
-            .map_err(io(format!("could not set {} aside", path.display())))?;
-        tracing::error!(path = %aside.display(), "a chunk was damaged on disk, and set aside");
-        Err(StoreError::Damaged(hash.to_string()))
+        // There may be two copies, and one that is left would hide the damage.
+        loop {
+            let path = match self.read_chunk(hash) {
+                // Somebody else may have done it, and a backup replaced it, meanwhile.
+                Ok(Ok(data)) => return Ok(data),
+                Ok(Err(path)) => path,
+                Err(StoreError::NotFound(_)) => return Err(StoreError::Damaged(hash.to_string())),
+                Err(error) => return Err(error),
+            };
+            std::fs::rename(&path, &aside)
+                .map_err(io(format!("could not set {} aside", path.display())))?;
+            tracing::error!(path = %aside.display(), "a chunk was damaged on disk, and set aside");
+        }
     }
 
     /// Returns the subset of `hashes` that cannot be restored: those the store
@@ -431,7 +537,8 @@ impl Store {
         Ok(self.root.join("repos").join(repo))
     }
 
-    /// Stores a manifest, assigning it a fresh id.
+    /// Stores a manifest, assigning it a fresh id, unless it is one that was
+    /// stored already and whose sender did not get to hear about it.
     pub fn create_snapshot(&self, repo: &str, mut snapshot: Snapshot) -> Result<SnapshotSummary> {
         let dir = self.repo_dir(repo)?;
         if snapshot.repo != repo {
@@ -461,6 +568,11 @@ impl Store {
         sync_dir(&dir)?;
         sync_dir(&self.root.join("repos"))?;
 
+        let _storing = lock(&self.storing);
+        if let Some(summary) = self.find_resent(&dir, &snapshot)? {
+            tracing::info!(repo, snapshot = summary.id, "a snapshot was sent again");
+            return Ok(summary);
+        }
         snapshot.id = new_snapshot_id();
         while dir.join("snapshots").join(format!("{}.json", snapshot.id)).exists() {
             snapshot.id = new_snapshot_id();
@@ -487,14 +599,32 @@ impl Store {
         Ok(summary)
     }
 
+    /// A recent snapshot that is the same as this one. The time in it is exact
+    /// enough to tell two backups of the same files apart.
+    fn find_resent(&self, dir: &Path, new: &Snapshot) -> Result<Option<SnapshotSummary>> {
+        let since = jiff::Timestamp::now() - RESENT_WITHIN;
+        for id in self.snapshot_ids(dir)? {
+            if crate::retention::time_of(&id).is_none_or(|time| time < since) {
+                continue;
+            }
+            let index = std::fs::read(dir.join("index").join(format!("{id}.json"))).ok();
+            let Some(summary) =
+                index.and_then(|json| serde_json::from_slice::<SnapshotSummary>(&json).ok())
+            else {
+                continue;
+            };
+            if summary.created_at == new.created_at
+                && let Ok(old) = read_manifest(&dir.join("snapshots").join(format!("{id}.json")))
+                && old == (Snapshot { id, ..new.clone() })
+            {
+                return Ok(Some(summary));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn get_snapshot(&self, repo: &str, id: &str) -> Result<Snapshot> {
-        let path = self.snapshot_path(repo, id)?;
-        let bytes = std::fs::read(&path).map_err(|source| match source.kind() {
-            std::io::ErrorKind::NotFound => StoreError::NotFound(format!("snapshot {id}")),
-            _ => StoreError::Io { context: format!("could not read {}", path.display()), source },
-        })?;
-        serde_json::from_slice(&bytes)
-            .map_err(|source| StoreError::Corrupt { path: path.display().to_string(), source })
+        read_manifest(&self.snapshot_path(repo, id)?)
     }
 
     pub fn delete_snapshot(&self, repo: &str, id: &str) -> Result<()> {
@@ -521,10 +651,13 @@ impl Store {
         let dir = self.repo_dir(repo)?;
         let index = dir.join("index");
         if !index.exists() {
-            if dir.exists() {
-                return Ok(Vec::new());
+            if !dir.exists() {
+                return Err(StoreError::NotFound(format!("repository {repo}")));
             }
-            return Err(StoreError::NotFound(format!("repository {repo}")));
+            // Gone, and the snapshots are not. Without it they all get listed too.
+            if let Err(error) = std::fs::create_dir_all(&index) {
+                tracing::warn!(path = %index.display(), %error, "could not create the index");
+            }
         }
 
         let mut summaries = Vec::new();
@@ -601,24 +734,31 @@ impl Store {
     // ---- repositories and totals -----------------------------------------
 
     fn repo_names(&self) -> Result<Vec<String>> {
+        let mut names: Vec<String> = self
+            .repo_dirs()?
+            .iter()
+            .filter_map(|dir| dir.file_name()?.to_str())
+            .filter(|name| validate_repo_name(name).is_ok())
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// All directories in `repos/`, also those somebody gave another name.
+    fn repo_dirs(&self) -> Result<Vec<PathBuf>> {
         let repos = self.root.join("repos");
-        let mut names = Vec::new();
+        let mut dirs = Vec::new();
         let entries =
             std::fs::read_dir(&repos).map_err(io(format!("could not list {}", repos.display())))?;
         for entry in entries {
             let failed = || io(format!("could not list {}", repos.display()));
             let entry = entry.map_err(failed())?;
-            if !std::fs::metadata(entry.path()).map_err(failed())?.is_dir() {
-                continue;
-            }
-            if let Some(name) = entry.file_name().to_str()
-                && validate_repo_name(name).is_ok()
-            {
-                names.push(name.to_string());
+            if std::fs::metadata(entry.path()).map_err(failed())?.is_dir() {
+                dirs.push(entry.path());
             }
         }
-        names.sort();
-        Ok(names)
+        Ok(dirs)
     }
 
     /// Whether anything was ever stored in a repository.
@@ -677,14 +817,29 @@ impl Store {
         let (now, zone) = (jiff::Timestamp::now(), jiff::tz::TimeZone::system());
         let (mut due, mut total) = (Vec::new(), 0);
         for repo in self.repo_names()? {
-            let snapshots = self.list_snapshots(&repo)?;
+            let mut snapshots = self.list_snapshots(&repo)?;
             total += snapshots.len() as u64;
             if let Some(keep) = rules.for_repo(&repo) {
+                snapshots.iter_mut().for_each(|snapshot| self.name_only_file(snapshot));
                 let ids = crate::retention::due(&snapshots, keep, now, &zone);
                 due.extend(ids.into_iter().map(|id| (repo.clone(), id)));
             }
         }
         Ok((due, total))
+    }
+
+    /// Before 0.1.4, a snapshot of one file did not say so, and looked like one
+    /// of the directory that the file is in. Backups of another file from there
+    /// must not count as newer ones of this.
+    fn name_only_file(&self, snapshot: &mut SnapshotSummary) {
+        let stats = &snapshot.stats;
+        if snapshot.file.is_some() || (stats.files, stats.dirs, stats.symlinks) != (1, 0, 0) {
+            return;
+        }
+        let manifest = self.get_snapshot(&snapshot.repo, &snapshot.id).ok();
+        let name = manifest.and_then(|manifest| Some(manifest.entries.first()?.path.clone()));
+        // If that cannot be told, it is like no other, and stays.
+        snapshot.file = Some(name.unwrap_or_else(|| format!("/{}", snapshot.id)));
     }
 
     pub fn stats(&self) -> Result<ServerStats> {
@@ -704,24 +859,15 @@ impl Store {
 
     /// Deletes chunks no snapshot references.
     ///
-    /// Takes the write side of the store lock, so uploads and manifest writes
-    /// wait for it; chunks younger than [`GC_GRACE`] are spared so that a
-    /// backup still in flight keeps the chunks it is counting on.
+    /// Chunks younger than [`GC_GRACE`] are spared, so that a backup still in
+    /// flight keeps the chunks it is counting on. Looking for the others can
+    /// take long, and nobody has to wait for that. Only removing them takes the
+    /// write side of the store lock, a batch at a time and after another look at
+    /// what has changed.
     pub fn collect_garbage(&self) -> Result<GcReport> {
-        let _guard = self.gc_lock.write().unwrap_or_else(|e| e.into_inner());
-
-        let mut referenced: HashSet<String> = HashSet::new();
-        for repo in self.repo_names()? {
-            // By the manifests, not the index: what is missing here is deleted.
-            for id in self.snapshot_ids(&self.repo_dir(&repo)?)? {
-                let snapshot = match self.get_snapshot(&repo, &id) {
-                    // Deleted since it was listed.
-                    Err(StoreError::NotFound(_)) => continue,
-                    snapshot => snapshot?,
-                };
-                referenced.extend(snapshot.chunk_hashes().map(str::to_string));
-            }
-        }
+        let _collecting = lock(&self.collecting);
+        let mut references = References::default();
+        self.note_references(&mut references)?;
 
         let cutoff = SystemTime::now() - GC_GRACE;
         let mut report = GcReport::default();
@@ -732,7 +878,7 @@ impl Store {
                 Some(name) => name,
                 None => return,
             };
-            if referenced.contains(name) {
+            if references.chunks.contains(name) {
                 report.kept_objects += 1;
                 return;
             }
@@ -744,19 +890,54 @@ impl Store {
             }
         })?;
 
-        for (path, size) in doomed {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    report.removed_objects += 1;
-                    report.freed_bytes += size;
-                }
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "could not remove unreferenced chunk");
+        for batch in doomed.chunks(GC_BATCH) {
+            let _guard = self.gc_lock.write().unwrap_or_else(|e| e.into_inner());
+            self.note_references(&mut references)?;
+            for (path, size) in batch {
+                let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+                let modified = std::fs::metadata(path).and_then(|metadata| metadata.modified());
+                if references.chunks.contains(name) || modified.is_ok_and(|time| time > cutoff) {
                     report.kept_objects += 1;
+                    continue;
+                }
+                match std::fs::remove_file(path) {
+                    Ok(()) => {
+                        report.removed_objects += 1;
+                        report.freed_bytes += size;
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), %error, "could not remove a chunk");
+                        report.kept_objects += 1;
+                    }
                 }
             }
         }
         Ok(report)
+    }
+
+    /// Adds the chunks of all snapshots that have not been read yet.
+    ///
+    /// By the manifests, not the index, and in every directory, whatever its
+    /// name: a chunk that is missing here gets deleted.
+    fn note_references(&self, references: &mut References) -> Result<()> {
+        for dir in self.repo_dirs()? {
+            for id in self.snapshot_ids(&dir)? {
+                let path = dir.join("snapshots").join(format!("{id}.json"));
+                if references.read.contains(&path) {
+                    continue;
+                }
+                match read_manifest(&path) {
+                    Ok(snapshot) => {
+                        references.chunks.extend(snapshot.chunk_hashes().map(str::to_string));
+                    }
+                    // Deleted since it was listed.
+                    Err(StoreError::NotFound(_)) => continue,
+                    Err(error) => return Err(error),
+                }
+                references.read.insert(path);
+            }
+        }
+        Ok(())
     }
 
     fn walk_objects<T: Default>(
@@ -807,6 +988,26 @@ impl Store {
         })?;
         path.parent().map_or(Ok(()), sync_dir)
     }
+}
+
+/// What a cleanup has to keep.
+#[derive(Default)]
+struct References {
+    chunks: HashSet<String>,
+    /// The manifests that these are from.
+    read: HashSet<PathBuf>,
+}
+
+fn read_manifest(path: &Path) -> Result<Snapshot> {
+    let bytes = std::fs::read(path).map_err(|source| match source.kind() {
+        ErrorKind::NotFound => {
+            let id = path.file_stem().unwrap_or_default().display();
+            StoreError::NotFound(format!("snapshot {id}"))
+        }
+        _ => io(format!("could not read {}", path.display()))(source),
+    })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|source| StoreError::Corrupt { path: path.display().to_string(), source })
 }
 
 /// The extension that compressed chunks have in `tmp/`.
@@ -876,16 +1077,18 @@ fn sync_dir(path: &Path) -> Result<()> {
         .map_err(io(format!("could not write {} to disk", path.display())))
 }
 
-/// Orders snapshots by when they were taken, newest first.
+/// Orders snapshots by when they were stored, newest first.
 ///
-/// Ids carry a timestamp but only to the second, and two backups can finish
-/// inside the same second, so the recorded instant decides and the id is only
-/// a tie-breaker. Manifests with an unreadable timestamp sort last rather than
-/// disappearing from the listing.
+/// That is in the id, by the server's clock. A machine whose own clock was once
+/// ahead would otherwise have that one backup as its latest for years. Ids only
+/// go to the second, so within one the machine's time decides. Snapshots without
+/// any readable time sort last rather than disappearing from the listing.
 fn sort_newest_first(summaries: &mut [SnapshotSummary]) {
     summaries.sort_by_cached_key(|summary| {
+        let taken = summary.created_at.parse::<jiff::Timestamp>().ok();
         (
-            std::cmp::Reverse(summary.created_at.parse::<jiff::Timestamp>().ok()),
+            std::cmp::Reverse(crate::retention::time_of(&summary.id).or(taken)),
+            std::cmp::Reverse(taken),
             std::cmp::Reverse(summary.id.clone()),
         )
     });
@@ -909,6 +1112,7 @@ mod tests {
             repo: repo.into(),
             hostname: "test".into(),
             root: "/data".into(),
+            file: None,
             created_at: easybackup_core::util::now_rfc3339(),
             tags: vec![],
             entries: vec![Entry {
@@ -957,20 +1161,21 @@ mod tests {
     #[test]
     fn snapshots_are_listed_newest_first() {
         let (_dir, store) = store();
+        // The machine's clock was ahead when it made the older one.
         let mut older = snapshot("laptop", vec![]);
-        older.created_at = "2026-01-01T00:00:00Z".into();
+        older.created_at = "2036-01-01T00:00:00Z".into();
         let mut newer = snapshot("laptop", vec![]);
         newer.created_at = "2026-06-01T12:00:00Z".into();
 
-        // Stored oldest last, so the listing cannot be right by accident.
-        let newer = store.create_snapshot("laptop", newer).unwrap();
+        let newer = store.create_snapshot("laptop", newer).unwrap().id;
         let older = store.create_snapshot("laptop", older).unwrap();
+        let older = backdate(&store, &older, 3);
 
         let listed = store.list_snapshots("laptop").unwrap();
         assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].id, newer.id);
-        assert_eq!(listed[1].id, older.id);
-        assert_eq!(store.get_snapshot("laptop", &older.id).unwrap().id, older.id);
+        assert_eq!(listed[0].id, newer);
+        assert_eq!(listed[1].id, older);
+        assert_eq!(store.get_snapshot("laptop", &older).unwrap().id, older);
     }
 
     #[test]
@@ -982,6 +1187,7 @@ mod tests {
         first.created_at = "2026-01-01T00:00:00Z".into();
         let mut second = snapshot("laptop", vec![]);
         second.created_at = "2026-01-01T00:00:00Z".into();
+        second.tags = vec!["another one".into()];
 
         let first = store.create_snapshot("laptop", first).unwrap();
         let second = store.create_snapshot("laptop", second).unwrap();
@@ -1140,6 +1346,101 @@ mod tests {
         assert!(entry.exists(), "it is put back");
         std::fs::write(&entry, b"{").unwrap();
         assert_eq!(store.list_snapshots("laptop").unwrap(), before);
+    }
+
+    #[test]
+    fn snapshots_without_any_index_are_still_listed() {
+        let (_dir, store) = store();
+        stored(&store, b"abc");
+        let before = store.list_snapshots("laptop").unwrap();
+        let index = store.root().join("repos/laptop/index");
+        std::fs::remove_dir_all(&index).unwrap();
+        assert_eq!(store.list_snapshots("laptop").unwrap(), before);
+        assert_eq!(std::fs::read_dir(&index).unwrap().count(), 1, "and it is made again");
+        assert!(matches!(store.list_snapshots("other"), Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn a_snapshot_that_is_sent_again_is_stored_once() {
+        let (_dir, store) = store();
+        let sent = snapshot("laptop", vec![]);
+        let first = store.create_snapshot("laptop", sent.clone()).unwrap();
+        assert_eq!(store.create_snapshot("laptop", sent.clone()).unwrap(), first);
+        assert_eq!(store.list_snapshots("laptop").unwrap().len(), 1);
+
+        let next = Snapshot { created_at: easybackup_core::util::now_rfc3339(), ..sent };
+        assert_ne!(store.create_snapshot("laptop", next).unwrap().id, first.id);
+    }
+
+    #[test]
+    fn a_chunk_that_got_lost_does_not_stop_other_backups() {
+        let (_dir, store) = store();
+        let lost = blake3::hash(b"lost").to_hex().to_string();
+        store.put_chunk(&lost, b"lost").unwrap();
+        for entry in std::fs::read_dir(store.root().join("tmp")).unwrap().flatten() {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+        stored(&store, b"somebody else's");
+
+        let wanted = snapshot("laptop", vec![lost.clone()]);
+        let refused = store.create_snapshot("laptop", wanted.clone());
+        assert!(matches!(refused, Err(StoreError::MissingChunks(1))), "{refused:?}");
+        assert!(store.put_chunk(&lost, b"lost").unwrap(), "it can be sent again");
+        store.create_snapshot("laptop", wanted).unwrap();
+    }
+
+    #[test]
+    fn only_one_server_uses_a_data_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("new/data");
+        let held = claim(&data).unwrap();
+        assert!(held.is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        assert!(matches!(claim(&data), Err(StoreError::Invalid(_))));
+        drop(held);
+        assert!(claim(&data).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_renamed_repository_keeps_its_chunks() {
+        let (_dir, store) = store();
+        let hash = stored(&store, b"abc");
+        let repos = store.root().join("repos");
+        std::fs::rename(repos.join("laptop"), repos.join("laptop (old)")).unwrap();
+        let old = filetime::FileTime::from_system_time(SystemTime::now() - GC_GRACE * 2);
+        filetime::set_file_mtime(plain_path(&store, &hash), old).unwrap();
+        assert_eq!(store.collect_garbage().unwrap().removed_objects, 0);
+        assert!(store.repos().unwrap().is_empty());
+    }
+
+    #[test]
+    fn files_from_one_directory_do_not_push_each_other_out() {
+        let (_dir, store) = store();
+        let hash = blake3::hash(b"abc").to_hex().to_string();
+        store.put_chunk(&hash, b"abc").unwrap();
+        for (days, file, says_so) in
+            [(9, "a.db", false), (8, "b.db", false), (7, "a.db", true), (6, "b.db", true)]
+        {
+            let mut one = snapshot("laptop", vec![hash.clone()]);
+            one.entries[0].path = file.into();
+            one.stats.files = 1;
+            one.file = says_so.then(|| file.into());
+            let made = store.create_snapshot("laptop", one).unwrap();
+            backdate(&store, &made, days);
+        }
+        let keep = Retention { daily: 1, weekly: 0, monthly: 0 };
+        let rules = RetentionRules { default: Some(keep), ..RetentionRules::default() };
+        let (due, _) = store.due(&rules).unwrap();
+        let mut files: Vec<String> = due
+            .iter()
+            .map(|(repo, id)| store.get_snapshot(repo, id).unwrap().entries[0].path.clone())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["a.db", "b.db"], "the older one of each");
     }
 
     #[test]

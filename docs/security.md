@@ -42,5 +42,8 @@ problem may go unnoticed.
 
 ## Restoring
 
-Paths in a backup are checked before anything is written, so a damaged or hostile
-backup cannot write outside the directory you restore into.
+Paths in a backup are checked before anything is written, and links are not followed,
+so a damaged or hostile backup cannot write outside the directory you restore into.
+
+Files can be read by you alone until they are complete. Setuid and setgid bits, which
+let a program run as its owner, do not come back: the owner is whoever restores.

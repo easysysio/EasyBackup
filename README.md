@@ -176,6 +176,9 @@ without any sign-in — only sensible on a trusted network — with
 `--allow-anonymous`; and to serve the API without the web interface, with
 `--no-web`.
 
+To keep the backups on another disk, see
+[docs/server.md](docs/server.md#keep-the-backups-somewhere-else).
+
 ### 2. Register a client
 
 On the machine you want to back up, with the client [installed](#install):
@@ -205,10 +208,11 @@ file, and the `--server`, `--token` and `--repo` flags override both.
 
 To hand out a token without typing a password on the machine, add it under
 **Clients** on the web page, or with `easybackup-server --data … client add
-laptop`, and store the token with `easybackup config set`.
+laptop`, and store the token with `sudo easybackup --system config set`.
 
 If the server's certificate ever changes, clients stop and say so rather than
-carry on. `easybackup trust` accepts the new one.
+carry on. `easybackup trust` accepts the new one. In a script it needs
+`--fingerprint`; `--yes` is not enough.
 
 ### 3. Choose what to back up
 
@@ -259,7 +263,9 @@ sudo easybackup ls latest --long
 sudo easybackup restore latest --target ~/restored
 ```
 
-Restore never overwrites an existing file unless you pass `--force`.
+Restore never overwrites an existing file unless you pass `--force`, and then
+replaces it only once the stored one has arrived whole. If anything could not be
+restored, the command says what and fails.
 
 ## Scheduled backups
 
@@ -283,6 +289,9 @@ is the agent's own, so it behaves the same everywhere:
 - A run missed because the machine was off or asleep happens when it is back.
 - A failed run is retried after 5 minutes, then at growing intervals up to an
   hour. `job list` shows the error.
+- Files that cannot be read are left out, and `job list` says how many.
+- A job fails if its directory is empty, so a disk that is not mounted does not
+  pass for a good backup.
 - Jobs run one at a time, and changes to the config apply within seconds.
 
 With the machine-wide config file in `/etc/easybackup`, the agent runs as root
@@ -333,11 +342,11 @@ Useful flags:
 | `--include <glob>` | `ls`, `restore` | Only act on matching paths |
 | `--force` | `restore` | Replace files that already exist |
 | `--json` | `backup`, `snapshots`, `ls` | Machine-readable output |
-| `--yes` | anything that asks | Skip the confirmation prompt |
+| `--yes` | anything that asks | Skip the confirmation prompt, except about a certificate |
 
 Globs support `?`, `*` within a path segment and `**` across segments. A pattern
 with no `/` matches file names at any depth, so `--exclude node_modules` works
-the way it does in `.gitignore`.
+the way it does in `.gitignore`. Naming a directory means everything in it.
 
 `forget` removes the snapshot; the space comes back on the next `gc`. Garbage
 collection spares any chunk a backup used in the last day, so it is safe to run
@@ -411,7 +420,9 @@ is revoked. Nobody can register a machine under a name whose backups are not
 theirs. An administrator can hand a machine to somebody else with the **Owner**
 list under **Clients**; do that for machines from before there were owners, which
 only administrators see. When somebody's account is removed, their machines are
-back to being seen by administrators only.
+back to being seen by administrators only. The machine keeps its token through
+all of this, so if the old owner still has it, revoke the machine and register it
+again.
 
 The first account is always an administrator, and the last one cannot be removed.
 Administrators add people under **Users** on the web page, and choose there
@@ -496,12 +507,14 @@ Everything the server owns lives under one directory:
 <data>/retention.json                          how many backups to keep
 <data>/settings.json                           how to compress
 <data>/tmp/                                    new data on its way to the disk
+<data>/server.lock                             keeps a second server out
 <data>/damaged/                                chunks found damaged, set aside
 <data>/tls/                                    generated certificate and private key
 <data>/auth/credentials.json                   users and clients, as hashes
 ```
 
-Backing up the server itself means copying that directory. Chunk files are
+One server at a time can use it. Backing up the server itself means copying that
+directory. Chunk files are
 immutable and named after their contents, so an interrupted copy or an
 rsync-style replica converges.
 
@@ -533,8 +546,10 @@ for the endpoints, the manifest schema and what a third-party client has to do.
 - **At rest.** Chunks are compressed, not encrypted. There is no client-side encryption yet,
   so anyone who can read the data directory can read the backups. Use an
   encrypted filesystem underneath if that matters.
-- **Restores.** Manifest paths are validated before anything is written, so a
-  hostile or corrupted manifest cannot escape the restore target.
+- **Restores.** Manifest paths are validated before anything is written, and
+  links are not followed, so a hostile or corrupted manifest cannot escape the
+  restore target. Files arrive readable by you alone until they are complete, and
+  without setuid and setgid bits.
 
 ## Platforms
 

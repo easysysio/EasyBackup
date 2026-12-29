@@ -96,6 +96,9 @@ pub enum AgentAction {
 
 pub fn job_command(cli: &Cli, action: &JobAction) -> Result<()> {
     let files = ClientFiles::new(config_path(cli)?);
+    if matches!(action, JobAction::Run { .. }) {
+        only_saved_settings(cli)?;
+    }
     match action {
         JobAction::Add(args) => {
             let mut config = ClientConfig::stored_at(&files.config)?;
@@ -162,6 +165,19 @@ pub fn job_command(cli: &Cli, action: &JobAction) -> Result<()> {
     }
 }
 
+/// Scheduled backups go by the config file alone. Saying otherwise and being
+/// ignored could send a backup to the wrong place.
+fn only_saved_settings(cli: &Cli) -> Result<()> {
+    let global = &cli.global;
+    if global.server.is_some() || global.token.is_some() || global.repo.is_some() {
+        bail!(
+            "jobs and the agent use the saved settings, not --server, --token or --repo; change \
+             those with `easybackup config set` or `easybackup job set`"
+        );
+    }
+    Ok(())
+}
+
 /// The agent runs in another directory, so jobs are stored with absolute paths.
 fn existing(path: &PathBuf) -> Result<PathBuf> {
     if !path.exists() {
@@ -197,6 +213,14 @@ fn list(files: &ClientFiles) -> Result<()> {
             (Some(at), Some(error)) => {
                 problems.push(format!("{}: {error}", job.name));
                 format!("{} FAILED", format_local_time(&at.to_string()))
+            }
+            (Some(at), None) if status.skipped > 0 => {
+                problems.push(format!(
+                    "{}: {} path(s) could not be read and are not in the last backup; `easybackup \
+                     job run {}` names them",
+                    job.name, status.skipped, job.name
+                ));
+                format!("{} ({} skipped)", format_local_time(&at.to_string()), status.skipped)
             }
             (Some(at), None) => format_local_time(&at.to_string()),
         };
@@ -267,6 +291,7 @@ fn run(cli: &Cli, files: &ClientFiles, name: &str) -> Result<()> {
 pub fn agent_command(cli: &Cli, action: &AgentAction) -> Result<()> {
     let files = ClientFiles::new(config_path(cli)?);
     let scope = Scope::for_config(&files.config);
+    only_saved_settings(cli)?;
     match action {
         AgentAction::Install => {
             // Surface a missing server or an untrusted certificate while
@@ -337,10 +362,9 @@ pub fn agent_command(cli: &Cli, action: &AgentAction) -> Result<()> {
 fn warn_if_replaceable(service: &Service) {
     if service.is_replaceable() {
         eprintln!(
-            "warning: the agent runs as root, but {} belongs to another user, who could replace \
-             it. Better: `sudo install -m 0755 \"{}\" /usr/local/bin/` and install the agent \
-             from there",
-            service.program.display(),
+            "warning: the agent runs as root, but other users can replace {} or a directory it is \
+             in. Better: use the installer, or copy it to a place that only root can change, and \
+             install the agent from there",
             service.program.display()
         );
     }

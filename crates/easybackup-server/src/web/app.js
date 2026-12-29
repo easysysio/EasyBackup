@@ -68,6 +68,8 @@ function formatUnixTime(seconds) {
 
 let toastTimer = null;
 function toast(message, isError = false) {
+  // The sign-in form is there already, and says why.
+  if (message === "unauthorized") return;
   const node = byId("toast");
   node.textContent = message;
   node.classList.toggle("bad", isError);
@@ -127,9 +129,14 @@ async function api(path, options = {}) {
   headers.set("X-EasyBackup", "web");
   if (options.body) headers.set("Content-Type", "application/json");
 
+  const asked = state.who;
   const response = await fetch(path, { ...options, headers });
+  // Somebody signed out meanwhile, and maybe somebody else in: not for them.
+  if (asked && state.who !== asked) throw new Error("unauthorized");
   if (response.status === 401 && path !== "/v1/session") {
-    showSignIn(state.who ? "Your session has ended. Please sign in again." : "");
+    // Only the first of several requests has something to say.
+    if (state.who) showSignIn("Your session has ended. Please sign in again.");
+    else if (byId("sign-in").hidden) showSignIn();
     throw new Error("unauthorized");
   }
   if (!response.ok) {
@@ -400,6 +407,13 @@ function renderRepoFilter() {
   select.value = state.repos.some((repo) => repo.name === previous) ? previous : "";
 }
 
+// A backup of a single file names it apart from the folder it is in.
+function sourceOf({ root, file }) {
+  if (!file) return root;
+  const separator = root.includes("\\") && !root.includes("/") ? "\\" : "/";
+  return root.endsWith(separator) ? root + file : root + separator + file;
+}
+
 function renderSnapshots() {
   const rows = state.snapshots.map((snapshot) =>
     el("tr", {}, [
@@ -408,7 +422,7 @@ function renderSnapshots() {
       el("td", { text: snapshot.hostname }),
       el("td", { class: "numeric", text: String(snapshot.stats.files) }),
       el("td", { class: "numeric", text: formatBytes(snapshot.stats.total_bytes) }),
-      el("td", { class: "path", title: snapshot.root, text: snapshot.root }),
+      el("td", { class: "path", title: sourceOf(snapshot), text: sourceOf(snapshot) }),
       el("td", { text: (snapshot.tags || []).join(", ") }),
       el("td", {}, [
         el("button", {
@@ -437,7 +451,8 @@ function renderSnapshots() {
 //
 // Plain words are treated as a substring search, which is what a search box
 // should do; anything with a glob character or a slash is matched the way
-// `--include` matches on the command line.
+// `--include` matches on the command line, where naming a folder means
+// everything in it.
 function buildMatcher(pattern) {
   const trimmed = pattern.trim();
   if (!trimmed) return () => true;
@@ -447,20 +462,37 @@ function buildMatcher(pattern) {
     return (path) => path.toLowerCase().includes(needle);
   }
 
-  const anchored = trimmed.includes("/");
-  const wildcards = { "**": ".*", "*": "[^/]*", "?": "[^/]" };
-  const source = trimmed.replace(
-    /\*\*|[*?.+^${}()|[\]\\]/g,
-    (found) => wildcards[found] ?? `\\${found}`,
-  );
+  const glob = trimmed.replace(/\/+$/, "");
+  // Without a slash, a pattern is about names, wherever they are.
+  const anchored = glob.includes("/");
+  const segments = glob
+    .split("/")
+    .filter((segment) => segment && segment !== ".")
+    .map((segment) => (segment === "**" ? null : segmentRegExp(segment)));
+  if (segments.length === 0) return () => false;
 
-  let regexp;
-  try {
-    regexp = new RegExp(`^${source}$`);
-  } catch {
-    return () => true;
-  }
-  return (path) => regexp.test(anchored ? path : path.split("/").pop());
+  const matches = (parts) =>
+    anchored ? matchSegments(segments, parts) : !segments[0] || segments[0].test(parts.at(-1));
+  return (path) => {
+    const parts = path.split("/");
+    return parts.some((_, index) => matches(parts.slice(0, index + 1)));
+  };
+}
+
+function segmentRegExp(segment) {
+  const source = segment.replace(/[*?.+^${}()|[\]\\]/g, (found) => {
+    if (found === "*") return ".*";
+    return found === "?" ? "." : `\\${found}`;
+  });
+  return new RegExp(`^${source}$`, "su");
+}
+
+// `null` stands for `**`: any number of folders, or none.
+function matchSegments(segments, parts) {
+  if (segments.length === 0) return parts.length === 0;
+  const [first, ...rest] = segments;
+  if (first) return parts.length > 0 && first.test(parts[0]) && matchSegments(rest, parts.slice(1));
+  return matchSegments(rest, parts) || (parts.length > 0 && matchSegments(segments, parts.slice(1)));
 }
 
 function renderEntries() {
@@ -507,7 +539,7 @@ function renderEntries() {
   const total = entries.reduce((sum, entry) => sum + (entry.size || 0), 0);
   byId("snapshot-meta").textContent =
     `${entries.length} of ${manifest.entries.length} entries, ${formatBytes(total)}. ` +
-    `Taken ${formatTime(manifest.created_at)} on ${manifest.hostname} from ${manifest.root}`;
+    `Taken ${formatTime(manifest.created_at)} on ${manifest.hostname} from ${sourceOf(manifest)}`;
 
   const parts = [table(["Kind", "Size", "Mode", "Modified", "Path", ""], rows)];
   if (entries.length > shown.length) {
@@ -523,15 +555,35 @@ function renderEntries() {
 
 // ---- actions --------------------------------------------------------------
 
+// Counts what was asked for, so that a late answer does not replace a newer one.
+const asked = { everything: 0, snapshots: 0, manifest: 0 };
+
 async function loadEverything() {
+  const turn = ++asked.everything;
+  // One part that cannot be read must not hide the others, least of all from
+  // the administrator who has to repair it.
+  const problems = [];
+  const part = async (wanted, path, otherwise = null) => {
+    if (!wanted) return otherwise;
+    try {
+      return await apiJson(path);
+    } catch (error) {
+      if (error.message === "unauthorized") throw error;
+      // The page says so in place, see renderRetention.
+      if (path !== "/v1/retention") problems.push(error.message);
+      return otherwise;
+    }
+  };
+  const { admin } = state.who;
   const [stats, settings, retention, repos, clients, users] = await Promise.all([
-    state.who.admin ? apiJson("/v1/stats") : null,
-    state.who.admin ? apiJson("/v1/settings") : null,
-    state.who.admin ? apiJson("/v1/retention") : null,
-    apiJson("/v1/repos"),
-    apiJson("/v1/clients"),
-    managesUsers() ? apiJson("/v1/users") : [],
+    part(admin, "/v1/stats"),
+    part(admin, "/v1/settings"),
+    part(admin, "/v1/retention"),
+    part(true, "/v1/repos", []),
+    part(true, "/v1/clients", []),
+    part(managesUsers(), "/v1/users", []),
   ]);
+  if (turn !== asked.everything) return;
   state.retention = retention;
   state.repos = repos;
   state.clients = clients;
@@ -544,21 +596,33 @@ async function loadEverything() {
   renderRetention();
   renderRepos();
   renderRepoFilter();
-  await loadSnapshots();
+  try {
+    await loadSnapshots();
+  } catch (error) {
+    if (error.message === "unauthorized") throw error;
+    problems.push(error.message);
+  }
+  if (problems.length > 0) toast([...new Set(problems)].join("; "), true);
 }
 
 async function loadSnapshots() {
+  const turn = ++asked.snapshots;
   const repo = byId("repo-filter").value;
   const path = repo ? `/v1/repos/${encodeURIComponent(repo)}/snapshots` : "/v1/snapshots";
-  state.snapshots = await apiJson(path);
+  const snapshots = await apiJson(path);
+  if (turn !== asked.snapshots) return;
+  state.snapshots = snapshots;
   renderSnapshots();
 }
 
 async function openSnapshot(repo, id) {
+  const turn = ++asked.manifest;
   try {
-    state.manifest = await apiJson(
+    const manifest = await apiJson(
       `/v1/repos/${encodeURIComponent(repo)}/snapshots/${encodeURIComponent(id)}`,
     );
+    if (turn !== asked.manifest) return;
+    state.manifest = manifest;
     byId("snapshot-title").textContent = `Snapshot ${id}`;
     byId("snapshot-detail").hidden = false;
     renderEntries();
@@ -683,11 +747,6 @@ function renderClients() {
   );
 }
 
-async function reloadClients() {
-  state.clients = await apiJson("/v1/clients");
-  renderClients();
-}
-
 byId("client-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.target;
@@ -700,7 +759,7 @@ byId("client-form").addEventListener("submit", async (event) => {
     });
     form.reset();
     showToken(created);
-    await reloadClients();
+    await loadEverything();
   } catch (error) {
     toast(error.message, true);
   }
@@ -709,12 +768,15 @@ byId("client-form").addEventListener("submit", async (event) => {
 // This page may be open on the server itself, under a name that leads nowhere
 // from another machine.
 const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
-byId("register-command").textContent =
-  `sudo easybackup register ${local ? location.origin.replace(location.hostname, "<this server's address>") : location.origin}`;
+const serverAddress = local
+  ? location.origin.replace(location.hostname, "<this server's address>")
+  : location.origin;
+byId("register-command").textContent = `sudo easybackup register ${serverAddress}`;
 
 function showToken({ client, token, fingerprint }) {
   // Every value is limited to characters that need no quoting in any shell.
-  let command = `easybackup config set --server ${location.origin} --repo ${client.repo}`;
+  // For the whole machine, which is what its agent and `job` commands go by.
+  let command = `sudo easybackup --system config set --server ${serverAddress} --repo ${client.repo}`;
   if (fingerprint) command += ` --fingerprint ${fingerprint}`;
   command += ` --token ${token}`;
   byId("token-title").textContent = `Set up ${client.name}`;
@@ -754,7 +816,7 @@ async function revokeClient(client) {
   try {
     await api(`/v1/clients/${encodeURIComponent(client.name)}`, { method: "DELETE" });
     toast(`Revoked ${client.name}`);
-    await reloadClients();
+    await loadEverything();
   } catch (error) {
     toast(error.message, true);
   }
@@ -914,18 +976,25 @@ byId("compression").addEventListener("change", async () => {
 });
 
 function renderRetention() {
-  if (!state.retention) return;
+  if (!state.who.admin) return;
+  if (!state.retention) {
+    byId("retention-default").textContent =
+      "The rules cannot be read, so nothing is deleted. Setting them again replaces them all.";
+    return;
+  }
   const keep = state.retention.default;
   byId("retention-default").textContent = keep
     ? `Keeps the last backup of each of the latest ${describeRetention(keep)}.`
     : "Keeps every backup, until the disk is full.";
 }
 
+const NO_RULES = { default: null, repos: {} };
+
 // Which repository the dialog is about; null for all without a rule of their own.
 let retentionFor = null;
 
 function openRetentionDialog(repo) {
-  const { default: shared, repos } = state.retention;
+  const { default: shared, repos } = state.retention || NO_RULES;
   const own = repo !== null && Object.hasOwn(repos, repo);
   const keep = own ? repos[repo] : shared;
   retentionFor = repo;
@@ -968,17 +1037,22 @@ byId("retention-form").addEventListener("submit", async (event) => {
         }
       : null;
   const repo = retentionFor;
+  const dialog = byId("retention-dialog");
+  // The latest, as another administrator may have changed something else.
+  const latest = () => (state.retention ? apiJson("/v1/retention") : structuredClone(NO_RULES));
   button.disabled = true;
   try {
-    // The latest, as another administrator may have changed something else.
-    const rules = await apiJson("/v1/retention");
+    const rules = await latest();
+    const before = JSON.stringify(rules);
     if (repo === null) rules.default = keep;
     else if (mode === "default") delete rules.repos[repo];
     else rules.repos[repo] = keep;
 
     const body = JSON.stringify(rules);
     const { due, snapshots } = await apiJson("/v1/retention/preview", { method: "POST", body });
-    byId("retention-dialog").close();
+    // Cancelled while the server was counting.
+    if (!dialog.open) return;
+    dialog.close();
     if (due > 0) {
       const confirmed = await confirmAction(
         "Delete old backups?",
@@ -986,15 +1060,19 @@ byId("retention-form").addEventListener("submit", async (event) => {
           "deleted. That happens within a day, and cannot be undone.",
       );
       if (!confirmed) return;
+      if (JSON.stringify(await latest()) !== before) {
+        await loadEverything();
+        throw new Error("Somebody else changed the rules meanwhile. Nothing was saved; try again.");
+      }
     }
     await api("/v1/retention", { method: "PUT", body });
     toast("Saved");
     await loadEverything();
   } catch (error) {
-    if (byId("retention-dialog").open) {
+    if (dialog.open) {
       byId("retention-error").textContent = error.message;
       byId("retention-error").hidden = false;
-    } else if (error.message !== "unauthorized") {
+    } else {
       toast(error.message, true);
     }
   } finally {

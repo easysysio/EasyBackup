@@ -10,11 +10,17 @@
 set -e
 
 TARGET=${1:-/var/www/easybackup}
+TARGET=${TARGET%/}
+# Before changing directory below.
+case "$TARGET" in
+  /*|"") ;;
+  *) TARGET=$PWD/$TARGET ;;
+esac
 
 # The target is removed wholesale below, so refuse anything that isn't a
 # dedicated directory.
 case "$TARGET" in
-  /|/var|/var/|/var/www|/var/www/) echo "Refusing to deploy over $TARGET" >&2; exit 1 ;;
+  ""|/var|/var/www|*/.|*/..) echo "Refusing to deploy over ${TARGET:-/}" >&2; exit 1 ;;
 esac
 
 cd "$(dirname "$0")"
@@ -24,6 +30,9 @@ git pull
 # Built before the old site is touched: a failed build leaves the live site up.
 mkdocs build --strict
 
+# Copied next to it first, so that a full disk leaves the live site up too.
+rm -rf "$TARGET.new"
+cp -r site "$TARGET.new"
 rm -rf "$TARGET"
-cp -r site "$TARGET"
+mv "$TARGET.new" "$TARGET"
 echo "Deployed to $TARGET"

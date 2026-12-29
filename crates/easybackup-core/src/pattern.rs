@@ -77,6 +77,12 @@ impl PatternSet {
     pub fn matches(&self, path: &str) -> bool {
         self.patterns.iter().any(|p| p.matches(path))
     }
+
+    /// Whether the path or a directory above it matches: naming a directory
+    /// means everything in it.
+    pub fn covers(&self, path: &str) -> bool {
+        self.matches(path) || path.match_indices('/').any(|(end, _)| self.matches(&path[..end]))
+    }
 }
 
 fn match_segments(segments: &[Segment], parts: &[&str]) -> bool {
@@ -104,12 +110,13 @@ fn match_glob(pattern: &str, text: &str) -> bool {
     let mut star: Option<(usize, usize)> = None;
 
     while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
+        // First, since a `*` in the text must not use up the one in the pattern.
+        if p < pattern.len() && pattern[p] == '*' {
             star = Some((p, t));
             p += 1;
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
         } else if let Some((star_p, star_t)) = star {
             p = star_p + 1;
             t = star_t + 1;

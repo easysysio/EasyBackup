@@ -398,6 +398,83 @@ fn a_manifest_cannot_write_outside_the_restore_target() {
 }
 
 #[test]
+fn a_restore_that_fails_leaves_the_existing_file_alone() {
+    let server = TestServer::start();
+    let client = server.client();
+    let source = tempfile::tempdir().unwrap();
+    // Longer names leave no room for a temporary one made from them.
+    let long = "n".repeat(250);
+    std::fs::write(source.path().join("a.txt"), b"stored").unwrap();
+    std::fs::write(source.path().join(&long), b"another").unwrap();
+    let id =
+        backup::backup(&client, &options("laptop", source.path()), &mut |_| {}).unwrap().summary.id;
+    let hash = blake3::hash(b"stored").to_hex().to_string();
+    std::fs::remove_file(server.data.path().join("objects").join(&hash[..2]).join(&hash)).unwrap();
+
+    let target = tempfile::tempdir().unwrap();
+    std::fs::write(target.path().join("a.txt"), b"what I have").unwrap();
+    let mut restore_options = RestoreOptions::new("laptop", &id, target.path());
+    restore_options.overwrite = true;
+    let restored = restore::restore(&client, &restore_options, &mut |_| {}).unwrap();
+
+    assert_eq!((restored.files, restored.failed), (1, 1), "{:?}", restored.warnings);
+    assert_eq!(std::fs::read(target.path().join("a.txt")).unwrap(), b"what I have");
+    assert_eq!(std::fs::read(target.path().join(&long)).unwrap(), b"another");
+    assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 2, "and nothing half done");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restore_does_not_follow_links_out_of_its_target() {
+    let server = TestServer::start();
+    let client = server.client();
+    let source = tempfile::tempdir().unwrap();
+    std::fs::create_dir(source.path().join("sub")).unwrap();
+    std::fs::write(source.path().join("sub/file"), b"contents").unwrap();
+    let id =
+        backup::backup(&client, &options("laptop", source.path()), &mut |_| {}).unwrap().summary.id;
+    let snapshot = client.snapshot("laptop", &id).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+
+    // One that is in the target already.
+    let target = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), target.path().join("sub")).unwrap();
+    let mut restore_options = RestoreOptions::new("laptop", &id, target.path());
+    restore_options.overwrite = true;
+    let _ = restore::restore_manifest(&client, &snapshot, &restore_options, &mut |_| {});
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+
+    // One that a hostile snapshot brings along.
+    let mut hostile = snapshot.clone();
+    let folder = hostile.entries.iter_mut().find(|entry| entry.path == "sub").unwrap();
+    folder.kind = easybackup_core::manifest::EntryKind::Symlink;
+    folder.target = Some(outside.path().display().to_string());
+    let target = tempfile::tempdir().unwrap();
+    restore_options.target = target.path().to_path_buf();
+    let _ = restore::restore_manifest(&client, &hostile, &restore_options, &mut |_| {});
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn naming_a_folder_restores_what_is_in_it() {
+    let server = TestServer::start();
+    let client = server.client();
+    let source = make_source();
+    let target = tempfile::tempdir().unwrap();
+    let outcome = backup::backup(&client, &options("laptop", source.path()), &mut |_| {}).unwrap();
+
+    let mut restore_options = RestoreOptions::new("laptop", &outcome.summary.id, target.path());
+    restore_options.include = PatternSet::new(["nested"]);
+    restore::restore(&client, &restore_options, &mut |_| {}).unwrap();
+    assert!(target.path().join("nested/deeper/empty.txt").exists());
+    assert!(!target.path().join("hello.txt").exists());
+
+    restore_options.include = PatternSet::new(["nowhere"]);
+    let error = restore::restore(&client, &restore_options, &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("matches"), "{error}");
+}
+
+#[test]
 fn a_dry_run_stores_nothing() {
     let server = TestServer::start();
     let client = server.client();
@@ -451,6 +528,8 @@ fn a_single_file_can_be_backed_up_on_its_own() {
             .unwrap();
     assert_eq!(outcome.summary.stats.files, 1);
     assert_eq!(outcome.summary.stats.dirs, 0);
+    assert_eq!(outcome.summary.file.as_deref(), Some("hello.txt"));
+    assert!(outcome.summary.source().ends_with("hello.txt"));
 
     let restore_options = RestoreOptions::new("laptop", &outcome.summary.id, target.path());
     restore::restore(&client, &restore_options, &mut |_| {}).unwrap();
@@ -964,6 +1043,12 @@ fn a_server_in_use_is_not_there_for_the_taking() {
         assert!(!server.client_with_token(None).info().unwrap().needs_setup);
         assert_eq!(set_up(server, "mallory", PASSWORD).status(), 409);
     }
+
+    // Its accounts were lost, but not the backups.
+    let lost = TestServer::start_with_tokens(true, false, &[]);
+    std::fs::create_dir_all(lost.data.path().join("repos/laptop/snapshots")).unwrap();
+    assert!(!lost.client_with_token(None).info().unwrap().needs_setup);
+    assert_eq!(set_up(&lost, "mallory", PASSWORD).status(), 409);
 
     let without_web = TestServer::start_with_tokens(false, false, &[]);
     assert!(!without_web.client_with_token(None).info().unwrap().needs_setup);

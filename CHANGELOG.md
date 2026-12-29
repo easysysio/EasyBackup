@@ -11,9 +11,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - A website with documentation, [easybackup.easysys.io](https://easybackup.easysys.io), kept in `docs/` and published with `deploy.sh`. Reading it sends nothing to GitHub or anybody else.
+- The window can leave files out of every backup of the computer, apart from those left out of a single one.
+
+### Security
+
+- Restoring no longer follows links out of the folder it restores into, whether they were there before or are part of the backup.
+- Restored files can be read by nobody else until they are complete, and setuid and setgid bits are not put back.
+- A server that has backups but no accounts no longer lets the first visitor create the administrator.
+- On Windows, only administrators can change the machine-wide settings, even if somebody else created their folder first.
+- On Windows, the program is always installed where only administrators can change it.
+- `easybackup trust --yes` no longer accepts a certificate that nobody compared; scripts pass `--fingerprint`.
+- `agent install` also warns when other users can change a folder that the program is in, not only the program itself.
+
+### Changed
+
+- A backup of an empty folder fails, because that usually means a disk that is not mounted.
+- Restoring with `--include` and the name of a folder restores everything in it, and so does the filter on the web page.
+- `easybackup restore` fails if anything could not be restored, and the window says what is missing.
+- `job list`, the window and the web page say more: files that were left out, and the name of a file that is backed up on its own.
+- `easybackup job run` and `agent install` refuse `--server`, `--token` and `--repo`, which they used to ignore.
+- The server cleans up unused data every day, also without a rule for old backups.
+- The server refuses to start if another one uses the same data.
 
 ### Fixed
 
+- Replacing a file during a restore no longer deletes it before the stored one has arrived.
+- Rules for old backups treat single files from the same folder as separate backups. They could delete all but one.
+- Backing up a single file that cannot be read fails, instead of storing an empty backup.
+- Backups that take longer than a day no longer lose data to the server's cleanup.
+- A big backup on a slow connection no longer gives up after five minutes, and is not stored twice when an answer is lost.
+- One damaged piece of new data on the server no longer stops all backups, and data on bad disk sectors is replaced by the next backup.
+- The window no longer overwrites settings that were changed elsewhere, such as a new token or patterns to leave out.
+- The window keeps the result of a backup or restore on screen, and no longer calls a dry run stored.
+- The Windows programs run without Microsoft's Visual C++ runtime.
+- The agent does not repeat a backup every few seconds when the machine's own disk is full, and one job with a wrong schedule no longer stops the others.
+- Backups on Linux skip `/proc`, `/sys` and the like, and do not hang on pipes.
+- Following symbolic links stops at links that lead back to a folder they are in.
+- The web page keeps working for administrators when the rules for old backups cannot be read.
+- The command that the web page shows for a new machine works on the machine-wide settings.
+- Installing the server package restarts a server that was running already, and installing it again after removing it starts it.
+- Cancelling an upgrade on Windows starts the agent again.
 - A client that is refused while it is still sending, for example because its token was revoked, is told why. It could see a broken connection instead, and keep trying for minutes.
 
 ## [0.1.3] — 2026-12-29

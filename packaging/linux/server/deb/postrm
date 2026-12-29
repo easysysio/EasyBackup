@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+# Not even `purge` may delete the backups in /var/lib/easybackup.
+if [ "$1" = "purge" ]; then
+    rm -f /var/lib/easybackup-server.removed
+fi

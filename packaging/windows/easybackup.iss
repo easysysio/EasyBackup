@@ -19,8 +19,9 @@ AppPublisher=EasyBackup contributors
 AppPublisherURL=https://github.com/easysysio/EasyBackup
 DefaultDirName={autopf}\EasyBackup
 DisableProgramGroupPage=yes
-DisableDirPage=auto
-; The agent runs this program as SYSTEM, so only administrators may change it.
+; Only administrators may write there, which matters because the agent runs this
+; program as SYSTEM.
+DisableDirPage=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -51,12 +52,34 @@ const
   EnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
   AgentTask = 'EasyBackup Agent';
 
+var
+  AgentsStopped: Boolean;
+
 function Schtasks(Arguments: String): Boolean;
 var
   Code: Integer;
 begin
   Result := Exec(ExpandConstant('{sys}\schtasks.exe'), Arguments + ' /TN "' + AgentTask + '"',
     '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+{ People may have an agent of their own too, named `EasyBackup Agent (<user>)`. }
+procedure PersonalAgents(Action: String);
+var
+  Code: Integer;
+begin
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "Get-ScheduledTask -TaskName ''' + AgentTask +
+    ' (*'' -ErrorAction SilentlyContinue | ' + Action + '"', '', SW_HIDE,
+    ewWaitUntilTerminated, Code);
+end;
+
+procedure StartAgents;
+begin
+  { Fails if there is none. }
+  Schtasks('/Run');
+  PersonalAgents('Start-ScheduledTask');
+  AgentsStopped := False;
 end;
 
 { Whether Windows would refuse to replace or delete the program. }
@@ -93,9 +116,18 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  if Schtasks('/End') then
-    WaitForAgent;
+  AgentsStopped := True;
+  Schtasks('/End');
+  PersonalAgents('Stop-ScheduledTask');
+  WaitForAgent;
   Result := '';
+end;
+
+{ However setup ends, cancelled or failed too. }
+procedure DeinitializeSetup;
+begin
+  if AgentsStopped then
+    StartAgents;
 end;
 
 procedure AddToPath;
@@ -136,8 +168,7 @@ begin
   if CurStep = ssPostInstall then
   begin
     AddToPath;
-    { After an upgrade, start the agent again. Fails if there is none. }
-    Schtasks('/Run');
+    StartAgents;
   end;
 end;
 
@@ -151,6 +182,7 @@ begin
   begin
     Exec(ExpandConstant('{app}\easybackup.exe'), '--system agent uninstall', '', SW_HIDE,
       ewWaitUntilTerminated, Code);
+    PersonalAgents('ForEach-Object { $_ | Stop-ScheduledTask; $_ | Unregister-ScheduledTask -Confirm:$false }');
     WaitForAgent;
   end;
   if CurUninstallStep = usPostUninstall then

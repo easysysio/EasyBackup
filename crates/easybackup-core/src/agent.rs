@@ -70,6 +70,8 @@ pub struct JobStatus {
     /// What was backed up; a job pointed somewhere else starts over.
     pub path: PathBuf,
     pub last_started: Option<Timestamp>,
+    /// When that run ended, one way or the other.
+    pub last_finished: Option<Timestamp>,
     pub last_success: Option<Timestamp>,
     pub last_snapshot: Option<String>,
     /// Set when the last run failed.
@@ -78,6 +80,8 @@ pub struct JobStatus {
     pub failures: u32,
     /// Paths the last successful run had to skip.
     pub skipped: usize,
+    /// Set while it runs, and still set if it was cut off.
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -117,9 +121,14 @@ pub fn next_run(job: &BackupJob, status: &JobStatus, now: &Zoned) -> Result<Opti
         return Ok(None);
     }
     // Never run, or run "in the future" because the clock was wrong: now is best.
-    let Some(last) = status.last_started.filter(|last| *last <= now.timestamp()) else {
+    // The same goes for a run that was cut off.
+    let last = status.last_started.filter(|last| *last <= now.timestamp() && !status.running);
+    let Some(last) = last else {
         return Ok(Some(now.clone()));
     };
+    // A run that failed after hours still gets a break before the next one.
+    let ended = status.last_finished.filter(|end| *end <= now.timestamp()).unwrap_or(last);
+    let ended = ended.max(last).to_zoned(now.time_zone().clone());
     let last = last.to_zoned(now.time_zone().clone());
     let Some(scheduled) = job.schedule.next_after(&last)? else { return Ok(None) };
     if status.failures == 0 {
@@ -128,10 +137,10 @@ pub fn next_run(job: &BackupJob, status: &JobStatus, now: &Zoned) -> Result<Opti
 
     let doublings = (status.failures - 1).min(10);
     let delay = (FIRST_RETRY_MINUTES << doublings).min(LAST_RETRY_MINUTES);
-    let retry = last
+    let retry = ended
         .checked_add(SignedDuration::from_mins(delay))
         .map_err(|e| Error::other(format!("could not schedule a retry: {e}")))?;
-    Ok(Some(scheduled.min(retry)))
+    Ok(Some(if scheduled > ended { scheduled.min(retry) } else { retry }))
 }
 
 /// [`next_run`] for people to read.
@@ -147,7 +156,9 @@ pub fn describe_next_run(job: &BackupJob, status: &JobStatus, now: &Zoned) -> Re
 /// Runs one job now and records how it went.
 ///
 /// Fails without recording anything if another job is running, from the agent
-/// or anywhere else that uses the same config file.
+/// or anywhere else that uses the same config file. Nor does it start if that
+/// cannot be recorded, or a full disk here would have the agent make the same
+/// backup again and again.
 pub fn run_job(
     files: &ClientFiles,
     name: &str,
@@ -155,14 +166,19 @@ pub fn run_job(
 ) -> Result<BackupOutcome> {
     let config = ClientConfig::load_at(&files.config)?;
     let job = config.job(name)?;
-    let _lock = lock(&files.run_lock())?
+    let _lock = lock_soon(&files.run_lock())?
         .ok_or_else(|| Error::other("another backup job is running on this machine"))?;
 
     let mut state = State::load(files);
     let mut status = state.status(job);
     status.last_started = Some(Timestamp::now());
+    status.running = true;
+    state.jobs.insert(job.name.clone(), status.clone());
+    state.save(files)?;
 
     let result = execute(&config, job, progress);
+    status.running = false;
+    status.last_finished = Some(Timestamp::now());
     match &result {
         Ok(outcome) => {
             status.last_success = Some(Timestamp::now());
@@ -206,12 +222,12 @@ pub fn is_running(files: &ClientFiles) -> bool {
 /// Runs jobs as they fall due, until the process is stopped.
 ///
 /// Being killed is fine at any moment: chunks already uploaded are found again
-/// by the next run, and a job is only recorded once it has finished.
+/// by the next run, and a job that was cut off is due again at once.
 pub fn run(files: &ClientFiles, log: &mut Log) -> Result<()> {
     if let Some(parent) = files.config.parent() {
         std::fs::create_dir_all(parent).path_context("create", parent)?;
     }
-    let _lock = lock(&files.agent_lock())?
+    let _lock = lock_soon(&files.agent_lock())?
         .ok_or_else(|| Error::other("an agent is already running for this config file"))?;
 
     log.line(&format!("agent {} started, using {}", crate::VERSION, files.config.display()));
@@ -228,7 +244,7 @@ pub fn run(files: &ClientFiles, log: &mut Log) -> Result<()> {
                 // The same broken config every few seconds is worth one line.
                 let problem = error.to_string();
                 if last_problem.as_ref() != Some(&problem) {
-                    log.line(&format!("cannot run jobs: {problem}"));
+                    log.line(&format!("not running anything: {problem}"));
                     last_problem = Some(problem);
                 }
             }
@@ -246,22 +262,37 @@ pub fn run_due(files: &ClientFiles, log: &mut Log) -> Result<bool> {
     let state = State::load(files);
     let now = Zoned::now();
 
-    let mut due: Option<(Zoned, &BackupJob)> = None;
+    // A job that has never run comes first: compared by when it was due, one
+    // that is always late would keep it waiting for ever.
+    let mut due: Option<((bool, Zoned), &BackupJob)> = None;
+    let mut problem = None;
     for job in &config.jobs {
-        if let Some(at) = next_run(job, &state.status(job), &now)?
-            && at <= now
-            && due.as_ref().is_none_or(|(earliest, _)| at < *earliest)
-        {
-            due = Some((at, job));
+        let status = state.status(job);
+        match next_run(job, &status, &now) {
+            Ok(Some(at)) if at <= now => {
+                let turn = (status.last_started.is_some() && !status.running, at);
+                if due.as_ref().is_none_or(|(first, _)| turn < *first) {
+                    due = Some((turn, job));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => problem = Some(error),
         }
     }
-    let Some((_, job)) = due else { return Ok(false) };
+    let Some((_, job)) = due else {
+        // One schedule that makes no sense must not hold up the other jobs.
+        return problem.map_or(Ok(false), Err);
+    };
     // Someone is running a job by hand; ours is still due when they finish.
     if lock(&files.run_lock())?.is_none() {
-        return Ok(false);
+        return Err(Error::other(format!("{} waits for another backup to finish", job.name)));
     }
+    // Before it says that it starts, since this may go on for days.
+    let probe = files.config.with_extension("state.probe");
+    crate::util::write_private(&probe, &[0; 4096])
+        .and_then(|()| std::fs::remove_file(&probe))
+        .path_context("record backups next to", &files.config)?;
 
-    let before = state.status(job);
     log.line(&format!("{}: backing up {}", job.name, job.path.display()));
     match run_job(files, &job.name, &mut |_| {}) {
         Ok(outcome) => {
@@ -281,9 +312,10 @@ pub fn run_due(files: &ClientFiles, log: &mut Log) -> Result<bool> {
         Err(error) => log.line(&format!("{}: FAILED: {error}", job.name)),
     }
 
-    // If the run could not be recorded (a full disk, say), the job still looks
+    // If the end could not be recorded (a full disk, say), the job still looks
     // due. Report that as being stuck, so the caller waits instead of spinning.
-    if State::load(files).status(job) == before {
+    let status = State::load(files).status(job);
+    if status.running || status.last_started.is_none() {
         return Err(Error::other(format!(
             "could not record the result of `{}` in {}",
             job.name,
@@ -295,18 +327,40 @@ pub fn run_due(files: &ClientFiles, log: &mut Log) -> Result<bool> {
 
 /// Takes an exclusive lock, released when the file is dropped or the process
 /// ends in any way. `None` means somebody else holds it.
+///
+/// Nobody else may even read the file: that is enough to take the lock, and so
+/// to stop every backup of this machine.
 fn lock(path: &Path) -> Result<Option<File>> {
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .path_context("open the lock file", path)?;
+    let mut options = File::options();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).path_context("open the lock file", path)?;
+    #[cfg(unix)]
+    {
+        // Earlier versions made it readable. Failing means it is not ours.
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(error).path_context("lock", path),
     }
+}
+
+/// [`lock`], but not put off by somebody who only looks whether it is taken.
+fn lock_soon(path: &Path) -> Result<Option<File>> {
+    for _ in 0..10 {
+        if let Some(file) = lock(path)? {
+            return Ok(Some(file));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(None)
 }
 
 /// Where the agent reports what it does.
@@ -387,6 +441,51 @@ mod tests {
         // A retry never delays a run that was scheduled sooner anyway.
         let next = next_run(&job("every 1m"), &ran("2026-12-26T02:00", 3), &now);
         assert_eq!(next.unwrap(), Some(at("2026-12-26T02:01")));
+        // It counts from the end of the run, however long that took.
+        let status = JobStatus {
+            last_finished: Some(at("2026-12-26T04:00").timestamp()),
+            ..ran("2026-12-26T02:00", 1)
+        };
+        let next = next_run(&job("hourly"), &status, &at("2026-12-26T04:00"));
+        assert_eq!(next.unwrap(), Some(at("2026-12-26T04:05")));
+    }
+
+    #[test]
+    fn a_run_that_was_cut_off_is_due_again() {
+        let now = at("2026-12-26T02:30");
+        let status = JobStatus { running: true, ..ran("2026-12-26T02:00", 0) };
+        assert_eq!(next_run(&job("daily 02:00"), &status, &now).unwrap(), Some(now));
+    }
+
+    #[test]
+    fn nothing_runs_that_cannot_be_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ClientFiles::new(dir.path().join("config.json"));
+        let config = ClientConfig { jobs: vec![job("hourly")], ..ClientConfig::default() };
+        config.save_to(&files.config).unwrap();
+        // A directory in its place, as good a reason as a full disk.
+        std::fs::create_dir(files.state()).unwrap();
+        let error = run_job(&files, "docs", &mut |_| {}).unwrap_err().to_string();
+        assert!(error.contains("write"), "and not that there is no server: {error}");
+    }
+
+    #[test]
+    fn a_job_that_never_ran_is_not_kept_waiting_by_one_that_is_always_late() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ClientFiles::new(dir.path().join("config.json"));
+        let late = BackupJob { name: "late".into(), ..job("every 1m") };
+        let new = BackupJob { name: "new".into(), ..job("daily 02:00") };
+        let mut state = State::default();
+        let status = JobStatus { path: late.path.clone(), ..ran("2026-12-01T00:00", 0) };
+        state.jobs.insert(late.name.clone(), status);
+        state.save(&files).unwrap();
+        // Without a server every run fails, which is recorded all the same.
+        let config = ClientConfig { jobs: vec![late, new], ..ClientConfig::default() };
+        config.save_to(&files.config).unwrap();
+        let mut log = Log::File(files.log());
+        assert!(run_due(&files, &mut log).unwrap());
+        let written = std::fs::read_to_string(files.log()).unwrap();
+        assert!(written.contains("new: ") && !written.contains("late: "), "{written}");
     }
 
     #[test]
@@ -423,6 +522,12 @@ mod tests {
         let held = lock(&files.agent_lock()).unwrap();
         assert!(held.is_some());
         assert!(is_running(&files));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(files.agent_lock()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         drop(held);
         assert!(!is_running(&files));
     }

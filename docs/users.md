@@ -27,7 +27,8 @@ the command that the page shows. The token in it is shown only once.
 - **A machine belongs to whoever registered it,** and so do its backups, even after
   it is revoked.
 - **An administrator can hand it to somebody else** with the **Owner** list under
-  **Clients**.
+  **Clients**. The machine keeps its token, so if the old owner still has that,
+  revoke the machine and register it again.
 - **When somebody's account is removed,** their machines keep backing up, but only
   administrators see them until they get a new owner.
 
@@ -56,5 +57,19 @@ sudo easybackup-server --data /var/lib/easybackup user password admin
 
 `easybackup forget` and `easybackup gc` are refused with a machine's token. A script
 that needs them uses a full-access token: `easybackup-server --new-token` prints one,
-and `EASYBACKUP_TOKENS` in the [server's settings](server.md#settings) accepts it.
+and the server accepts those in a file:
+
+```bash
+sudo install -m 0600 -o easybackup /dev/null /etc/easybackup-server.tokens
+```
+
+Put the token in that file, one per line, and name the file in the
+[server's settings](server.md#settings). `EASYBACKUP_TOKENS` takes the token itself,
+but everybody with an account on that machine can read a service's settings.
+
+```ini
+[Service]
+Environment=EASYBACKUP_TOKEN_FILE=/etc/easybackup-server.tokens
+```
+
 Never put it on a machine that only needs to back up.

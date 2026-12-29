@@ -86,6 +86,20 @@ nothing until you [register it](getting-started.md#2-register-a-machine).
     installed. Until the account exists, anybody who can reach the server can
     create it.
 
+If the server's machine has a firewall, let the others in on port 8787:
+
+=== "Debian / Ubuntu / Raspberry Pi OS"
+
+    ```bash
+    sudo ufw allow 8787/tcp
+    ```
+
+=== "RHEL / Fedora / openSUSE"
+
+    ```bash
+    sudo firewall-cmd --permanent --add-port=8787/tcp && sudo firewall-cmd --reload
+    ```
+
 ## macOS and Windows
 
 Download the newest client and open it:

@@ -13,7 +13,7 @@ use easybackup_server::auth::{self, Auth};
 use easybackup_server::credentials::CredentialStore;
 use easybackup_server::retention;
 use easybackup_server::serve::serve;
-use easybackup_server::store::Store;
+use easybackup_server::store::{self, Store};
 use easybackup_server::tls::{self, ServerTls};
 
 const DEFAULT_MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -187,12 +187,28 @@ async fn main() -> Result<()> {
     if args.allow_anonymous && !auth.is_open() {
         tracing::warn!("--allow-anonymous has no effect: this server has users, clients or tokens");
     }
+    if auth.is_orphaned() {
+        tracing::warn!(
+            "there are backups here, but no accounts. Create one on this machine with \
+             `easybackup-server --data {} user add <name>`",
+            args.data.display()
+        );
+    }
     if auth.is_open() {
         tracing::warn!(
             "running without authentication: anyone who can reach this port can read and write backups"
         );
     }
 
+    // Clients cut files without asking, so a smaller limit would refuse most.
+    let largest = easybackup_core::chunker::ChunkConfig::default().max;
+    if args.max_chunk_bytes < largest {
+        anyhow::bail!("--max-chunk-bytes must be at least {largest}, the most that clients send");
+    }
+    // Both before touching the data, which another server may be using.
+    let _claim = store::claim(&args.data)?;
+    let listener = std::net::TcpListener::bind(args.listen)
+        .with_context(|| format!("could not listen on {}", args.listen))?;
     let store = Store::open(&args.data)
         .with_context(|| format!("could not open the data directory {}", args.data.display()))?;
     let data_dir = store.root().display().to_string();
@@ -209,8 +225,6 @@ async fn main() -> Result<()> {
     retention::run_daily(state.store.clone());
     let app = api::router(state).layer(TraceLayer::new_for_http());
 
-    let listener = std::net::TcpListener::bind(args.listen)
-        .with_context(|| format!("could not listen on {}", args.listen))?;
     let bound = listener.local_addr().unwrap_or(args.listen);
     tracing::info!(
         address = %format!("{}://{bound}", if tls.is_some() { "https" } else { "http" }),

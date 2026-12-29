@@ -43,10 +43,6 @@ pub fn run_daily(store: Arc<Store>) {
 /// In this order, a deleted snapshot's data stays for another day, and somebody
 /// who is restoring it can finish.
 pub fn clean_up(store: &Store) -> Result<(), StoreError> {
-    let rules = store.retention()?;
-    if rules.default.is_none() && rules.repos.values().all(Option::is_none) {
-        return Ok(());
-    }
     match store.collect_garbage() {
         Ok(report) => tracing::info!(
             removed = report.removed_objects,
@@ -55,7 +51,7 @@ pub fn clean_up(store: &Store) -> Result<(), StoreError> {
         ),
         Err(error) => tracing::error!(%error, "daily garbage collection failed"),
     }
-    let (due, _) = store.due(&rules)?;
+    let (due, _) = store.due(&store.retention()?)?;
     for (repo, id) in due {
         match store.delete_snapshot(&repo, &id) {
             Ok(()) => tracing::info!(repo, snapshot = id, "old snapshot deleted"),
@@ -69,7 +65,8 @@ pub fn clean_up(store: &Store) -> Result<(), StoreError> {
 
 /// The ids of those `snapshots` of one repository that `keep` does not cover.
 ///
-/// Each folder of each machine counts for itself. The rules count days, weeks
+/// Each folder of each machine counts for itself, and so does each file that is
+/// backed up on its own. The rules count days, weeks
 /// and months that have a snapshot, and keep the last one of each. A machine
 /// that stopped backing up therefore keeps what it has.
 pub fn due(
@@ -78,12 +75,13 @@ pub fn due(
     now: Timestamp,
     zone: &TimeZone,
 ) -> Vec<String> {
-    let mut folders: HashMap<(&str, &str), Vec<(Timestamp, &str)>> = HashMap::new();
+    type Source<'a> = (&'a str, &'a str, Option<&'a str>);
+    let mut folders: HashMap<Source, Vec<(Timestamp, &str)>> = HashMap::new();
     for snapshot in snapshots {
         // One without a time in its id is not the server's to judge.
         if let Some(time) = time_of(&snapshot.id) {
             folders
-                .entry((&snapshot.hostname, &snapshot.root))
+                .entry((&snapshot.hostname, &snapshot.root, snapshot.file.as_deref()))
                 .or_default()
                 .push((time, &snapshot.id));
         }
@@ -147,6 +145,7 @@ mod tests {
             repo: "laptop".into(),
             hostname: "laptop".into(),
             root: root.into(),
+            file: None,
             created_at: time.to_string(),
             tags: vec![],
             stats: Stats::default(),

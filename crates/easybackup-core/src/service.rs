@@ -40,6 +40,10 @@ impl Service {
     pub fn new(config: &Path, scope: Scope) -> Result<Self> {
         let program = std::env::current_exe()
             .map_err(|e| Error::io("could not find this program's own location", e))?;
+        // Not the link it may have been started through: whoever can change that
+        // link would choose what runs from then on.
+        #[cfg(unix)]
+        let program = program.canonicalize().unwrap_or(program);
         let config =
             std::path::absolute(config).path_context("resolve the config file path", config)?;
         Ok(Self { program, config, scope })
@@ -64,9 +68,7 @@ impl Service {
     pub fn is_replaceable(&self) -> bool {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            let owned_by_root = std::fs::metadata(&self.program).is_ok_and(|m| m.uid() == 0);
-            self.scope == Scope::System && !owned_by_root
+            self.scope == Scope::System && !self.program.ancestors().all(only_root_changes)
         }
         #[cfg(not(unix))]
         false
@@ -86,6 +88,22 @@ impl Service {
     }
 }
 
+/// Whether nobody but root can replace this file or what is in this directory.
+#[cfg(unix)]
+fn only_root_changes(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    const STICKY: u32 = 0o1000;
+    /// macOS lets this group, its administrators, change /Applications.
+    const ADMIN_GROUP: u32 = 80;
+    std::fs::metadata(path).is_ok_and(|metadata| {
+        let mode = metadata.mode();
+        let trusted_group = cfg!(target_os = "macos") && metadata.gid() == ADMIN_GROUP;
+        let group_writes = mode & 0o020 != 0 && !trusted_group;
+        let others_write = mode & 0o002 != 0;
+        metadata.uid() == 0 && (mode & STICKY != 0 || !(group_writes || others_write))
+    })
+}
+
 // The definitions are plain text built on every platform, so that they can be
 // tested on every platform.
 
@@ -99,10 +117,19 @@ fn systemd_unit(service: &Service) -> String {
         Scope::User => "default.target",
         Scope::System => "multi-user.target",
     };
+    // A backup that was missed runs at once, and by then what it reads and where
+    // it goes should be there. Only the system's services can wait for this.
+    let after = match service.scope {
+        Scope::User => "",
+        Scope::System => {
+            "Wants=network-online.target\nAfter=network-online.target local-fs.target remote-fs.target\n"
+        }
+    };
     format!(
         "[Unit]\n\
          Description=EasyBackup agent\n\
          Documentation=https://github.com/easysysio/EasyBackup\n\
+         {after}\
          \n\
          [Service]\n\
          ExecStart={}\n\
@@ -365,7 +392,11 @@ mod platform {
 
     pub fn install(service: &Service) -> Result<()> {
         let name = task_name(service.scope);
-        let user = run("whoami", &[])?;
+        // Not from `whoami`, which writes names in the console's old alphabet.
+        let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+            (Ok(domain), Ok(name)) => format!("{domain}\\{name}"),
+            _ => run("whoami", &[])?,
+        };
         let definition = service.config.with_extension("task.xml");
         // schtasks wants UTF-16 with a byte order mark, as it exports itself.
         let bytes: Vec<u8> = std::iter::once(0xFEFF)
@@ -435,7 +466,24 @@ mod tests {
             "{unit}"
         );
         assert!(unit.contains("WantedBy=default.target"));
-        assert!(systemd_unit(&service("/x", "/c", Scope::System)).contains("multi-user.target"));
+        assert!(!unit.contains("network-online"));
+        let unit = systemd_unit(&service("/x", "/c", Scope::System));
+        assert!(unit.contains("multi-user.target"));
+        assert!(unit.contains("\nAfter=network-online.target"), "{unit}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_others_can_replace_is_noticed() {
+        let system = service("/bin/ls", "/c", Scope::System);
+        assert!(!system.is_replaceable());
+        // Whoever runs the tests owns this one, or the directory it is in.
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("easybackup");
+        std::fs::write(&program, b"").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(Service { program, ..system }.is_replaceable());
     }
 
     #[test]

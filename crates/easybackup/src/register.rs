@@ -119,17 +119,30 @@ pub fn register(cli: &Cli, args: &RegisterArgs) -> Result<()> {
     })?;
 
     let name = &registered.client.name;
-    config.use_registration(&registered);
-    config.save_to(&path).with_context(|| {
+    // Somebody may have changed the jobs while these questions were asked.
+    let (server, fingerprint) = (config.server, config.fingerprint);
+    let save = || -> easybackup_core::Result<ClientConfig> {
+        let mut config = ClientConfig::stored_at(&path)?;
+        config.server = server;
+        config.fingerprint = fingerprint;
+        config.use_registration(&registered);
+        config.save_to(&path)?;
+        Ok(config)
+    };
+    let config = save().with_context(|| {
         format!("{name} was added to the server, but its token could not be saved; revoke it under Clients and try again")
     })?;
 
     println!("registered as {name}; the token is in {}", path.display());
     if path == ClientConfig::system_path()
-        && let Ok(personal) = ClientConfig::personal_path()
-        && personal.exists()
+        && let Some(personal) = personal_settings()
     {
-        println!("the settings and jobs in {} are not used any more", personal.display());
+        let personal = personal.display();
+        println!("the settings and jobs in {personal} are not used any more");
+        println!(
+            "If you installed an agent for them, it goes on until you remove it, as yourself:"
+        );
+        println!("  easybackup --config \"{personal}\" agent uninstall");
     }
     if config.jobs.is_empty() {
         let command = command_prefix(cli);
@@ -141,6 +154,22 @@ pub fn register(cli: &Cli, args: &RegisterArgs) -> Result<()> {
         println!("  {command} agent install");
     }
     Ok(())
+}
+
+/// The settings of whoever registers this machine, from before it had its own.
+/// With `sudo`, that is somebody else than the current user.
+fn personal_settings() -> Option<PathBuf> {
+    let own = ClientConfig::personal_path().ok();
+    let before_sudo = || {
+        let user = std::env::var("SUDO_USER").ok()?;
+        let accounts = std::fs::read_to_string("/etc/passwd").ok()?;
+        let mut fields = accounts
+            .lines()
+            .map(|line| line.split(':'))
+            .find(|fields| fields.clone().next() == Some(&user))?;
+        Some(PathBuf::from(fields.nth(5)?).join(".config/easybackup/config.json"))
+    };
+    own.into_iter().chain(before_sudo()).find(|path| path.exists())
 }
 
 /// How to run further commands on the same config file.

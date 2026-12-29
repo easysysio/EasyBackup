@@ -90,6 +90,14 @@ fn generate(dir: &Path, certificate: &Path, key: &Path) -> Result<()> {
         .with_context(|| format!("could not write {}", key.display()))?;
     std::fs::write(certificate, signed.pem())
         .with_context(|| format!("could not write {}", certificate.display()))?;
+    // Root may be the first to ask for the fingerprint, before the server, which
+    // has an account of its own, has ever run.
+    if let Some(data) = dir.parent() {
+        for path in [dir, key, certificate] {
+            crate::credentials::own_like(path, data)
+                .with_context(|| format!("could not change the owner of {}", path.display()))?;
+        }
+    }
     Ok(())
 }
 

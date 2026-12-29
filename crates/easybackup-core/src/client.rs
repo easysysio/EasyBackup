@@ -17,14 +17,23 @@ use crate::manifest::{
     PROTOCOL_VERSION, Snapshot, SnapshotSummary, validate_hash, validate_repo_name,
 };
 use crate::protocol::{
-    ErrorBody, GcReport, Identity, MAX_CHECKED_CHUNKS, MissingChunksRequest, MissingChunksResponse,
-    NewClientResponse, RegisterRequest, RepoInfo, ServerInfo, ServerStats,
+    ErrorBody, GcReport, Identity, MAX_ASKED_CHUNKS, MAX_CHECKED_CHUNKS, MAX_MANIFEST_BYTES,
+    MissingChunksRequest, MissingChunksResponse, NewClientResponse, RegisterRequest, RepoInfo,
+    ServerInfo, ServerStats,
 };
 use crate::tls::{Fingerprint, Observed, TlsConnector};
 
 /// Chunks are at most a few MiB, but manifests of large trees can be big.
-const MAX_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: u64 = 2 * MAX_MANIFEST_BYTES as u64;
 const RETRIES: u32 = 3;
+
+/// For a request and its answer, unless a manifest is among them.
+const PATIENCE: Duration = Duration::from_secs(5 * 60);
+/// For the server to act on a manifest: it checks that every chunk is there,
+/// and may have to finish a cleanup first.
+const LONG_PATIENCE: Duration = Duration::from_secs(60 * 60);
+/// The slowest link worth waiting for, in bytes per second.
+const SLOWEST_LINK: u64 = 4 * 1024;
 
 /// How long a backup or restore that has begun waits for a server that went
 /// away: enough for it to restart, or for an update of its machine.
@@ -70,7 +79,7 @@ impl Client {
         }
 
         let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(300)))
+            .timeout_global(Some(PATIENCE))
             .timeout_connect(Some(Duration::from_secs(15)))
             // We want the response body of a failure, not just its status code.
             .http_status_as_error(false)
@@ -185,6 +194,7 @@ impl Client {
             return Ok(Vec::new());
         }
         let url = self.url(&format!("/v1/repos/{repo}/chunks/missing"));
+        debug_assert!(hashes.len() <= MAX_ASKED_CHUNKS);
         let body = MissingChunksRequest { hashes: hashes.to_vec() };
         let response: MissingChunksResponse = self.retry(|| {
             let res = self
@@ -281,10 +291,20 @@ impl Client {
     pub fn create_snapshot(&self, snapshot: &Snapshot) -> Result<SnapshotSummary> {
         validate_repo_name(&snapshot.repo)?;
         let url = self.url(&format!("/v1/repos/{}/snapshots", snapshot.repo));
+        let manifest = serde_json::to_vec(snapshot)?;
+        let sending = PATIENCE + Duration::from_secs(manifest.len() as u64 / SLOWEST_LINK);
+        // Safe to repeat: the server recognises a snapshot it already has.
         self.retry(|| {
             let res = self
                 .authorize(self.agent.post(&url))
-                .send_json(snapshot)
+                .content_type("application/json")
+                .config()
+                .timeout_global(None)
+                .timeout_send_body(Some(sending))
+                .timeout_recv_response(Some(LONG_PATIENCE))
+                .timeout_recv_body(Some(PATIENCE))
+                .build()
+                .send(&manifest[..])
                 .map_err(|e| self.transport_error(e))?;
             read_json(res)
         })
@@ -308,19 +328,37 @@ impl Client {
     pub fn snapshot(&self, repo: &str, id: &str) -> Result<Snapshot> {
         validate_repo_name(repo)?;
         validate_snapshot_id(id)?;
-        self.get_json(&format!("/v1/repos/{repo}/snapshots/{id}"))
+        let url = self.url(&format!("/v1/repos/{repo}/snapshots/{id}"));
+        self.retry(|| {
+            let res = self
+                .authorize(self.agent.get(&url))
+                .config()
+                .timeout_global(None)
+                .timeout_recv_response(Some(PATIENCE))
+                .timeout_recv_body(Some(LONG_PATIENCE))
+                .build()
+                .call()
+                .map_err(|e| self.transport_error(e))?;
+            read_json(res)
+        })
     }
 
     pub fn delete_snapshot(&self, repo: &str, id: &str) -> Result<()> {
         validate_repo_name(repo)?;
         validate_snapshot_id(id)?;
         let url = self.url(&format!("/v1/repos/{repo}/snapshots/{id}"));
+        let mut attempts = 0;
         self.retry(|| {
+            attempts += 1;
             let res = self
                 .authorize(self.agent.delete(&url))
                 .call()
                 .map_err(|e| self.transport_error(e))?;
-            check_status(res).map(|_| ())
+            match check_status(res) {
+                // The first attempt worked, and only its answer got lost.
+                Err(Error::Server { status: 404, .. }) if attempts > 1 => Ok(()),
+                result => result.map(|_| ()),
+            }
         })
     }
 
@@ -329,6 +367,11 @@ impl Client {
         let url = self.url("/v1/maintenance/gc");
         let res = self
             .authorize(self.agent.post(&url))
+            .config()
+            .timeout_global(None)
+            .timeout_recv_response(Some(6 * LONG_PATIENCE))
+            .timeout_recv_body(Some(PATIENCE))
+            .build()
             .send_empty()
             .map_err(|e| self.transport_error(e))?;
         read_json(res)
@@ -418,18 +461,28 @@ impl Client {
 
 fn read_json<T: DeserializeOwned>(response: Response<Body>) -> Result<T> {
     let mut response = check_status(response)?;
-    response
-        .body_mut()
-        .with_config()
-        .limit(MAX_RESPONSE_BYTES)
-        .read_json()
-        .map_err(|e| Error::Protocol(format!("could not decode the server's response: {e}")))
+    response.body_mut().with_config().limit(MAX_RESPONSE_BYTES).read_json().map_err(|error| {
+        match error {
+            ureq::Error::Json(error) if !error.is_io() && !error.is_eof() => {
+                Error::Protocol(format!("could not decode the server's response: {error}"))
+            }
+            // Cut off in the middle, so asking again may well help.
+            error => Error::Transport(format!("could not read the server's response: {error}")),
+        }
+    })
 }
 
 fn check_status(mut response: Response<Body>) -> Result<Response<Body>> {
     let status = response.status().as_u16();
-    if status < 400 {
+    if status < 300 {
         return Ok(response);
+    }
+    if status < 400 {
+        // An EasyBackup server never does this, so nothing has reached one.
+        let to = response.headers().get("location").and_then(|to| to.to_str().ok());
+        let to = to.unwrap_or("another address");
+        let message = format!("it sends us on to {to}; use that server's own address instead");
+        return Err(Error::Server { status, message });
     }
     let body = response.body_mut().read_to_string().unwrap_or_default();
     let message = serde_json::from_str::<ErrorBody>(&body).map(|e| e.error).unwrap_or_else(|_| {

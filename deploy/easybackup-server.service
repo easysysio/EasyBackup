@@ -11,6 +11,18 @@
 #   Environment=EASYBACKUP_LISTEN=0.0.0.0:9000
 #
 # `easybackup-server --help` lists the variables.
+#
+# To keep the backups somewhere else, that place has to belong to the server's
+# account, and the server has to be let out to it:
+#
+#   chown easybackup: /mnt/backups
+#   chmod 700 /mnt/backups
+#
+#   [Unit]
+#   RequiresMountsFor=/mnt/backups
+#   [Service]
+#   Environment=EASYBACKUP_DATA=/mnt/backups
+#   ReadWritePaths=/mnt/backups
 [Unit]
 Description=EasyBackup storage server
 Documentation=https://github.com/easysysio/EasyBackup
@@ -26,6 +38,8 @@ Environment=EASYBACKUP_LISTEN=0.0.0.0:8787
 ExecStart=/usr/bin/easybackup-server
 Restart=on-failure
 RestartSec=5s
+# Each client and browser takes a few.
+LimitNOFILE=65536
 
 # The server only ever needs its own data directory, and nobody else needs it.
 StateDirectory=easybackup

@@ -1,6 +1,7 @@
 //! The EasyBackup desktop window.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,8 @@ struct Registration {
 struct ScheduledJob {
     job: BackupJob,
     last: String,
+    /// Paths that are not in the last backup.
+    skipped: usize,
     next: String,
     error: Option<String>,
 }
@@ -93,6 +96,8 @@ pub struct App {
     repo: String,
     fingerprint: Option<String>,
     allow_http: bool,
+    /// The settings as last read or written, to tell what was edited here.
+    saved: ClientConfig,
     client: Option<Client>,
     info: Option<ServerInfo>,
     identity: Option<Identity>,
@@ -114,6 +119,8 @@ pub struct App {
     job_path: String,
     job_schedule: String,
     job_excludes: String,
+    /// Left out of every backup, one pattern per line.
+    machine_excludes: String,
 
     // Restore form
     target: String,
@@ -123,7 +130,7 @@ pub struct App {
     // Snapshot browsing
     snapshots: Vec<SnapshotSummary>,
     selected: Option<String>,
-    manifest: Option<Snapshot>,
+    manifest: Option<Arc<Snapshot>>,
     entry_filter: String,
 
     // Chrome
@@ -144,6 +151,7 @@ impl App {
             repo: String::new(),
             fingerprint: None,
             allow_http: false,
+            saved: ClientConfig::default(),
             client: None,
             info: None,
             identity: None,
@@ -160,6 +168,7 @@ impl App {
             job_path: String::new(),
             job_schedule: "daily 02:00".into(),
             job_excludes: String::new(),
+            machine_excludes: String::new(),
             target: String::new(),
             include: String::new(),
             overwrite: false,
@@ -189,19 +198,23 @@ impl App {
 
     /// Fills the window with the settings of this machine.
     fn adopt(&mut self, settings: Settings, ctx: &egui::Context) {
-        let config = &settings.config;
-        self.server = config.server.clone().unwrap_or_default();
-        self.token = config.token.clone().unwrap_or_default();
-        self.repo = config.repo.clone().unwrap_or_default();
-        self.fingerprint = config.fingerprint.clone();
-        self.allow_http = config.allow_http;
-        self.excludes = config.excludes.join("\n");
-        self.client = None;
+        self.show_settings(settings.config.clone());
         self.schedule = Some(ScheduleView::new(settings));
         // A configured client can go straight to showing what is on the server.
         if !self.server.is_empty() {
             self.start(Job::Connect, Some(ctx));
         }
+    }
+
+    fn show_settings(&mut self, config: ClientConfig) {
+        self.server = config.server.clone().unwrap_or_default();
+        self.token = config.token.clone().unwrap_or_default();
+        self.repo = config.repo.clone().unwrap_or_default();
+        self.fingerprint = config.fingerprint.clone();
+        self.allow_http = config.allow_http;
+        self.machine_excludes = config.excludes.join("\n");
+        self.saved = config;
+        self.client = None;
     }
 
     fn unlock(&mut self, ctx: &egui::Context) {
@@ -218,7 +231,14 @@ impl App {
         {
             return Some(client.clone());
         }
-        let token = (!self.token.trim().is_empty()).then(|| self.token.trim().to_string());
+        let client = self.new_client(true)?;
+        self.client = Some(client.clone());
+        Some(client)
+    }
+
+    fn new_client(&mut self, with_token: bool) -> Option<Client> {
+        let token = self.token.trim();
+        let token = (with_token && !token.is_empty()).then(|| token.to_string());
         let trust = match self.fingerprint.as_deref().map(str::parse).transpose() {
             Ok(fingerprint) => Trust { fingerprint, allow_http: self.allow_http },
             Err(error) => {
@@ -227,10 +247,7 @@ impl App {
             }
         };
         match Client::with_trust(&self.server, token, trust) {
-            Ok(client) => {
-                self.client = Some(client.clone());
-                Some(client)
-            }
+            Ok(client) => Some(client),
             Err(error) => {
                 self.fail(error.to_string());
                 None
@@ -240,13 +257,23 @@ impl App {
 
     fn start(&mut self, job: Job, ctx: Option<&egui::Context>) {
         if self.busy.is_some() {
+            self.note("something is still running; try again when it is done".into());
+            return;
+        }
+        self.message = None;
+        self.follow_up(job, ctx);
+    }
+
+    /// Starts something that nobody asked for, so what the last job had to say
+    /// stays on screen.
+    fn follow_up(&mut self, job: Job, ctx: Option<&egui::Context>) {
+        if self.busy.is_some() {
             return;
         }
         let Some(client) = self.client() else { return };
 
         self.busy = Some(job.label());
         self.progress = None;
-        self.message = None;
 
         let sender = self.events.0.clone();
         let ctx = ctx.cloned();
@@ -257,14 +284,19 @@ impl App {
         });
     }
 
+    // Neither of these ends a job that is running: only its last event does.
+
     fn fail(&mut self, message: String) {
-        self.busy = None;
         self.message = Some((message, true));
     }
 
     fn note(&mut self, message: String) {
-        self.busy = None;
         self.message = Some((message, false));
+    }
+
+    /// [`note`](Self::note), unless there is something to read already.
+    fn mention(&mut self, message: String) {
+        self.message.get_or_insert((message, false));
     }
 
     /// Machines may back up and restore; deleting is for administrators.
@@ -279,6 +311,10 @@ impl App {
 
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.1.try_recv() {
+            if !matches!(event, Event::Progress { .. }) {
+                self.busy = None;
+                self.progress = None;
+            }
             match event {
                 Event::Connected(info, identity, stats) => {
                     let mut summary = format!("connected to {} {}", info.name, info.version);
@@ -296,18 +332,18 @@ impl App {
                     self.info = Some(*info);
                     self.identity = Some(*identity);
                     self.stats = stats;
-                    self.note(summary);
+                    self.mention(summary);
                     if self.repo_name().is_some() {
-                        self.start(Job::ListSnapshots { repo: self.repo_name() }, Some(ctx));
+                        self.follow_up(Job::ListSnapshots { repo: self.repo_name() }, Some(ctx));
                     }
                 }
                 Event::Snapshots(snapshots) => {
-                    self.note(format!("{} snapshot(s)", snapshots.len()));
+                    self.mention(format!("{} snapshot(s)", snapshots.len()));
                     self.snapshots = snapshots;
                 }
                 Event::Snapshot(snapshot) => {
                     self.note(format!("{} loaded", snapshot.id));
-                    self.manifest = Some(*snapshot);
+                    self.manifest = Some(snapshot.into());
                 }
                 Event::Progress { text, fraction } => {
                     self.progress = Some((text, fraction));
@@ -315,33 +351,58 @@ impl App {
                 Event::BackupFinished(outcome) => {
                     self.schedule = None;
                     let stats = &outcome.summary.stats;
-                    self.note(format!(
-                        "snapshot {} stored — {} files, {} of data, {} uploaded{}",
-                        outcome.summary.id,
+                    let dry_run = outcome.summary.id == DRY_RUN_ID;
+                    let mut text = if dry_run {
+                        "dry run, nothing was uploaded".to_string()
+                    } else {
+                        format!("snapshot {} stored", outcome.summary.id)
+                    };
+                    text.push_str(&format!(
+                        " — {} files, {} of data",
                         stats.files,
-                        format_bytes(stats.total_bytes),
-                        format_bytes(stats.uploaded_bytes),
-                        if outcome.warnings.is_empty() {
-                            String::new()
-                        } else {
-                            format!(", {} path(s) skipped", outcome.warnings.len())
-                        }
+                        format_bytes(stats.total_bytes)
                     ));
-                    self.start(Job::ListSnapshots { repo: self.repo_name() }, Some(ctx));
+                    if !dry_run {
+                        text.push_str(&format!(
+                            ", {} uploaded",
+                            format_bytes(stats.uploaded_bytes)
+                        ));
+                    }
+                    if outcome.warnings.is_empty() {
+                        self.note(text);
+                    } else {
+                        self.fail(format!(
+                            "{text}, but {} path(s) were left out: {}",
+                            outcome.warnings.len(),
+                            first_few(&outcome.warnings)
+                        ));
+                    }
+                    if !dry_run {
+                        self.follow_up(Job::ListSnapshots { repo: self.repo_name() }, Some(ctx));
+                    }
                 }
                 Event::RestoreFinished(outcome) => {
-                    self.note(format!(
-                        "restored {} files, {} directories, {} symlinks ({}){}",
+                    let mut text = format!(
+                        "restored {} files, {} directories, {} symlinks ({})",
                         outcome.files,
                         outcome.dirs,
                         outcome.symlinks,
-                        format_bytes(outcome.bytes),
-                        if outcome.skipped == 0 {
-                            String::new()
-                        } else {
-                            format!("; {} already existed", outcome.skipped)
-                        }
-                    ));
+                        format_bytes(outcome.bytes)
+                    );
+                    if outcome.skipped > 0 {
+                        text.push_str(&format!("; {} already existed", outcome.skipped));
+                    }
+                    if outcome.failed > 0 {
+                        self.fail(format!(
+                            "{} COULD NOT BE RESTORED: {}\n{text}",
+                            outcome.failed,
+                            first_few(&outcome.warnings)
+                        ));
+                    } else if outcome.warnings.is_empty() {
+                        self.note(text);
+                    } else {
+                        self.fail(format!("{text}\n{}", first_few(&outcome.warnings)));
+                    }
                 }
                 Event::Forgotten(id) => {
                     self.snapshots.retain(|s| s.id != id);
@@ -357,7 +418,7 @@ impl App {
                         report.removed_objects,
                         format_bytes(report.freed_bytes)
                     ));
-                    self.start(Job::Connect, Some(ctx));
+                    self.follow_up(Job::Connect, Some(ctx));
                 }
                 Event::Registered(registered) => {
                     self.registration = None;
@@ -368,10 +429,16 @@ impl App {
                     self.client = None;
                     if self.save_settings() {
                         self.start(Job::Connect, Some(ctx));
+                    } else if let Some((error, _)) = self.message.take() {
+                        self.fail(format!(
+                            "{} was added to the server, but its token could not be saved: \
+                             {error}. Revoke it on the server's web page, under Clients, and try \
+                             again",
+                            registered.client.name
+                        ));
                     }
                 }
                 Event::Unlocked(access, settings) => {
-                    self.busy = None;
                     self.access = Some(access);
                     self.adopt(*settings, ctx);
                 }
@@ -403,8 +470,11 @@ impl App {
                     self.schedule = None;
                     if let Some(registration) = &mut self.registration {
                         registration.submitted = false;
+                        self.client = None;
                     }
-                    self.fail(message);
+                    // After a follow-up, that is only half of the story.
+                    let before = self.message.take().map(|(before, _)| format!("{before}\n"));
+                    self.fail(before.unwrap_or_default() + &message);
                 }
             }
         }
@@ -420,11 +490,15 @@ impl App {
         let result = access.read(false).and_then(|settings| {
             let mut config = settings.config;
             change(&mut config)?;
-            access.write(config)
+            access.write(config.clone())?;
+            Ok(config)
         });
         self.schedule = None;
         match result {
-            Ok(()) => true,
+            Ok(config) => {
+                self.saved.jobs = config.jobs;
+                true
+            }
             Err(error) => {
                 self.fail(error.to_string());
                 false
@@ -432,21 +506,27 @@ impl App {
         }
     }
 
+    /// Writes what was edited in this window, and only that: `easybackup
+    /// register`, say, may have written a newer token since it was opened.
     fn save_settings(&mut self) -> bool {
-        let server = self.server.trim().to_string();
-        let token = (!self.token.trim().is_empty()).then(|| self.token.trim().to_string());
-        let repo = self.repo_name();
-        let excludes = split_lines(&self.excludes);
-        let fingerprint = self.fingerprint.clone();
+        let text = |text: &str| Some(text.trim().to_string()).filter(|text| !text.is_empty());
+        let before = self.saved.clone();
+        let edited = ClientConfig {
+            server: text(&self.server),
+            token: text(&self.token),
+            repo: text(&self.repo),
+            excludes: split_lines(&self.machine_excludes),
+            fingerprint: self.fingerprint.clone(),
+            ..before.clone()
+        };
+        let mut written = None;
         let saved = self.edit_config(|config| {
-            config.server = (!server.is_empty()).then_some(server);
-            config.token = token;
-            config.repo = repo;
-            config.excludes = excludes;
-            config.fingerprint = fingerprint;
+            copy_edits(&before, &edited, config);
+            written = Some(config.clone());
             Ok(())
         });
-        if saved {
+        if let Some(config) = written.filter(|_| saved) {
+            self.show_settings(config);
             self.note("settings saved".into());
         }
         saved
@@ -454,6 +534,10 @@ impl App {
 
     /// Sends the registration form. The answer is an [`Event::Registered`].
     fn register(&mut self, ctx: &egui::Context) {
+        // The token is only handed out once, so it has to be possible to keep it.
+        if !self.edit_config(|_| Ok(())) {
+            return;
+        }
         let Some(form) = &mut self.registration else { return };
         form.submitted = true;
         let request = RegisterRequest {
@@ -462,8 +546,9 @@ impl App {
             name: form.name.trim().into(),
             repo: None,
         };
-        // The address may have been edited since the last connection.
-        self.client = None;
+        // The address may have been edited since the last connection, and a token
+        // that this machine already has is none of another server's business.
+        self.client = self.new_client(false);
         self.start(Job::Register(Box::new(request)), Some(ctx));
     }
 
@@ -515,6 +600,7 @@ impl ScheduleView {
                     Some(at) => format_local_time(&at.to_string()),
                     None => "never".into(),
                 },
+                skipped: status.skipped,
                 next: agent::describe_next_run(&job, &status, &now)
                     .unwrap_or_else(|error| error.to_string()),
                 error: status.last_error,
@@ -605,12 +691,15 @@ impl App {
                 self.client = None;
             }
             ui.label("Token");
-            ui.add(
+            let token = ui.add(
                 egui::TextEdit::singleline(&mut self.token)
                     .password(true)
                     .hint_text("optional")
                     .desired_width(140.0),
             );
+            if token.changed() {
+                self.client = None;
+            }
             ui.label("Repository");
             ui.add(
                 egui::TextEdit::singleline(&mut self.repo).hint_text("laptop").desired_width(120.0),
@@ -650,18 +739,20 @@ impl App {
             if let Some(busy) = &self.busy {
                 ui.spinner();
                 ui.label(busy.clone());
-            } else {
-                match &self.message {
-                    Some((text, true)) => {
-                        ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {text}"));
-                    }
-                    Some((text, false)) => {
-                        ui.label(text.clone());
-                    }
-                    None => {
-                        ui.label(format!("EasyBackup {VERSION}"));
-                    }
+            }
+            match &self.message {
+                Some((text, true)) => {
+                    let text = egui::RichText::new(format!("⚠ {text}"));
+                    let text = text.color(ui.visuals().error_fg_color);
+                    ui.add(egui::Label::new(text).wrap());
                 }
+                Some((text, false)) => {
+                    ui.add(egui::Label::new(text).wrap());
+                }
+                None if self.busy.is_none() => {
+                    ui.label(format!("EasyBackup {VERSION}"));
+                }
+                None => {}
             }
         });
         if let Some((text, fraction)) = self.progress.clone() {
@@ -700,7 +791,8 @@ impl App {
         });
 
         ui.add_space(4.0);
-        ui.label("Exclude patterns, one per line");
+        ui.label("Leave out of this backup: patterns, one per line")
+            .on_hover_text("For all backups of this computer, see the Schedule tab");
         ui.add(
             egui::TextEdit::multiline(&mut self.excludes)
                 .hint_text("*.tmp\nnode_modules\ntarget/**")
@@ -725,7 +817,11 @@ impl App {
                 repo: self.repo_name().unwrap_or_default(),
                 source: PathBuf::from(self.source.trim()),
                 tags: split_commas(&self.tags),
-                excludes: PatternSet::new(split_lines(&self.excludes)),
+                excludes: PatternSet::new(
+                    split_lines(&self.machine_excludes)
+                        .into_iter()
+                        .chain(split_lines(&self.excludes)),
+                ),
                 follow_symlinks: self.follow_symlinks,
                 chunking: ChunkConfig::default(),
                 dry_run: self.dry_run,
@@ -800,6 +896,15 @@ impl App {
                                     format!("{} failed", row.last),
                                 )
                                 .on_hover_text(error),
+                            None if row.skipped > 0 => ui
+                                .colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    format!("{}, {} skipped", row.last, row.skipped),
+                                )
+                                .on_hover_text(
+                                    "These could not be read and are not in the backup. Run it \
+                                     now to see which ones.",
+                                ),
                             None => ui.label(&row.last),
                         };
                         ui.label(&row.next);
@@ -826,6 +931,7 @@ impl App {
 
         ui.separator();
         self.new_job_form(ui);
+        self.machine_excludes_form(ui);
 
         if let Some(name) = run {
             self.start(Job::RunScheduled { access, name }, Some(ctx));
@@ -850,6 +956,22 @@ impl App {
                 self.start(job, Some(ctx));
             }
         }
+    }
+
+    fn machine_excludes_form(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.collapsing("Leave out of every backup of this computer", |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut self.machine_excludes)
+                    .hint_text("*.tmp\nnode_modules\ntarget/**")
+                    .desired_rows(4)
+                    .desired_width(340.0),
+            );
+            let edited = split_lines(&self.machine_excludes) != self.saved.excludes;
+            if ui.add_enabled(edited, egui::Button::new("Save")).clicked() {
+                self.save_settings();
+            }
+        });
     }
 
     fn new_job_form(&mut self, ui: &mut egui::Ui) {
@@ -954,6 +1076,7 @@ impl App {
         }
 
         let may_delete = self.may_delete();
+        let idle = self.busy.is_none();
         let mut load: Option<(String, String)> = None;
         let mut forget: Option<(String, String, String)> = None;
 
@@ -966,7 +1089,8 @@ impl App {
 
                 for snapshot in &self.snapshots {
                     let selected = self.selected.as_deref() == Some(snapshot.id.as_str());
-                    if ui.selectable_label(selected, "Open").clicked() {
+                    let open = ui.add_enabled_ui(idle, |ui| ui.selectable_label(selected, "Open"));
+                    if open.inner.clicked() {
                         load = Some((snapshot.repo.clone(), snapshot.id.clone()));
                     }
                     ui.label(format_local_time(&snapshot.created_at));
@@ -975,8 +1099,10 @@ impl App {
                     ui.label(snapshot.stats.files.to_string());
                     ui.label(format_bytes(snapshot.stats.total_bytes));
                     ui.horizontal(|ui| {
-                        ui.label(elide(&snapshot.root, 48)).on_hover_text(&snapshot.root);
-                        if may_delete && ui.small_button("Forget").clicked() {
+                        let source = snapshot.source();
+                        ui.label(elide(&source, 48)).on_hover_text(&source);
+                        let forget_it = egui::Button::new("Forget").small();
+                        if may_delete && ui.add_enabled(idle, forget_it).clicked() {
                             forget = Some((
                                 snapshot.repo.clone(),
                                 snapshot.id.clone(),
@@ -1015,7 +1141,7 @@ impl App {
 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(&manifest.id).strong());
-            ui.label(format!("from {}", manifest.root));
+            ui.label(format!("from {}", manifest.source()));
             if !manifest.tags.is_empty() {
                 ui.label(format!("[{}]", manifest.tags.join(", ")));
             }
@@ -1033,7 +1159,7 @@ impl App {
         let entries: Vec<_> = manifest
             .entries
             .iter()
-            .filter(|entry| filter.is_empty() || filter.matches(&entry.path))
+            .filter(|entry| filter.is_empty() || filter.covers(&entry.path))
             .collect();
 
         ui.label(
@@ -1088,7 +1214,7 @@ impl App {
             manifest.stats.files,
             format_bytes(manifest.stats.total_bytes)
         ));
-        ui.label(egui::RichText::new(format!("originally from {}", manifest.root)).weak());
+        ui.label(egui::RichText::new(format!("originally from {}", manifest.source())).weak());
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
@@ -1127,8 +1253,7 @@ impl App {
                 overwrite: self.overwrite,
                 restore_metadata: true,
             };
-            let job =
-                Job::Restore { snapshot: Box::new(manifest.clone()), options: Box::new(options) };
+            let job = Job::Restore { snapshot: manifest.clone(), options: Box::new(options) };
             if self.overwrite {
                 self.confirmation = Some(Confirmation {
                     question: format!(
@@ -1309,6 +1434,39 @@ impl App {
     }
 }
 
+/// What a backup is called that only looked.
+const DRY_RUN_ID: &str = "dry-run";
+
+/// Applies the differences between `before` and `edited` to `config`.
+fn copy_edits(before: &ClientConfig, edited: &ClientConfig, config: &mut ClientConfig) {
+    if edited.server != before.server {
+        config.server.clone_from(&edited.server);
+    }
+    if edited.token != before.token {
+        config.token.clone_from(&edited.token);
+    }
+    if edited.repo != before.repo {
+        config.repo.clone_from(&edited.repo);
+    }
+    if edited.excludes != before.excludes {
+        config.excludes.clone_from(&edited.excludes);
+    }
+    // A pinned certificate belongs to one server only.
+    if edited.fingerprint != before.fingerprint || edited.server != before.server {
+        config.fingerprint.clone_from(&edited.fingerprint);
+    }
+}
+
+/// The start of a list that may be very long.
+fn first_few(items: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut text = items[..items.len().min(SHOWN)].join("\n");
+    if items.len() > SHOWN {
+        text.push_str(&format!("\n…and {} more", items.len() - SHOWN));
+    }
+    text
+}
+
 fn split_lines(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect()
 }
@@ -1338,6 +1496,99 @@ fn elide(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_was_edited_is_saved() {
+        let config = |server: &str, token: &str, excludes: &[&str]| ClientConfig {
+            server: Some(server.into()),
+            token: Some(token.into()),
+            excludes: excludes.iter().map(|pattern| pattern.to_string()).collect(),
+            fingerprint: Some(format!("of {server}")),
+            ..ClientConfig::default()
+        };
+        // Opened with an old token, and registered again elsewhere since.
+        let before = config("https://a", "old", &[]);
+        let mut stored = config("https://a", "new", &["*.tmp"]);
+        copy_edits(&before, &before, &mut stored);
+        assert_eq!(stored, config("https://a", "new", &["*.tmp"]));
+
+        let edited = ClientConfig { fingerprint: None, ..config("https://b", "old", &["*.iso"]) };
+        copy_edits(&before, &edited, &mut stored);
+        let expected = ClientConfig { fingerprint: None, ..config("https://b", "new", &["*.iso"]) };
+        assert_eq!(stored, expected);
+    }
+
+    /// Draws one frame without a screen, and returns the text in it.
+    fn draw(app: &mut App, ctx: &egui::Context) -> String {
+        fn collect(shape: &egui::Shape, text: &mut String) {
+            match shape {
+                egui::Shape::Text(shape) => {
+                    text.push_str(shape.galley.text());
+                    text.push('\n');
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, text)),
+                _ => {}
+            }
+        }
+        let size = egui::vec2(1000.0, 700.0);
+        let mut text = String::new();
+        // The first one only measures.
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            output.textures_delta.clear();
+            text.clear();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut text);
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_restore_that_failed_says_so_and_keeps_saying_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ClientFiles::new(dir.path().join("config.json"));
+        ClientConfig { repo: Some("laptop".into()), ..ClientConfig::default() }
+            .save_to(&files.config)
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(files, &ctx);
+
+        for tab in [Tab::Backup, Tab::Schedule, Tab::Snapshots, Tab::Restore, Tab::Server] {
+            app.tab = tab;
+            assert!(draw(&mut app, &ctx).contains("Repository"));
+        }
+
+        app.busy = Some("restoring…".into());
+        app.note("settings saved".into());
+        let text = draw(&mut app, &ctx);
+        assert!(text.contains("restoring…") && text.contains("settings saved"), "{text}");
+
+        let outcome = easybackup_core::restore::RestoreOutcome {
+            files: 3,
+            failed: 1,
+            warnings: vec!["could not restore a.txt: gone".into()],
+            ..Default::default()
+        };
+        app.events.0.send(Event::RestoreFinished(Box::new(outcome))).unwrap();
+        app.events.0.send(Event::Snapshots(Vec::new())).unwrap();
+        let text = draw(&mut app, &ctx);
+        assert!(!text.contains("restoring…"), "{text}");
+        assert!(text.contains("1 COULD NOT BE RESTORED"), "{text}");
+        assert!(text.contains("could not restore a.txt: gone"), "{text}");
+    }
+
+    #[test]
+    fn long_lists_are_cut() {
+        let items: Vec<String> = (0..5).map(|n| n.to_string()).collect();
+        assert_eq!(first_few(&items[..2]), "0\n1");
+        assert_eq!(first_few(&items), "0\n1\n2\n…and 2 more");
+    }
 
     #[test]
     fn lists_are_split_and_trimmed() {

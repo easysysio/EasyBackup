@@ -11,6 +11,13 @@ use crate::tls::ServerTls;
 /// How long uploads in progress get to finish once a shutdown is requested.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
+/// How long a new connection may take to say what it wants. Without a limit,
+/// anybody could use up all connections by opening them and doing nothing.
+const FIRST_REQUEST: Duration = Duration::from_secs(30);
+
+/// How long an open connection may be idle. Clients keep theirs for less.
+const IDLE: Duration = Duration::from_secs(120);
+
 /// Serves `app` on `listener` until `shutdown` resolves.
 pub async fn serve(
     listener: TcpListener,
@@ -30,8 +37,18 @@ pub async fn serve(
     match tls {
         Some(tls) => {
             let config = axum_server::tls_rustls::RustlsConfig::from_config(tls.config.clone());
-            axum_server::from_tcp_rustls(listener, config)?.handle(handle).serve(service).await
+            let mut server = axum_server::from_tcp_rustls(listener, config)?
+                .handle(handle)
+                .first_request_timeout(FIRST_REQUEST);
+            server.http_builder().http1().header_read_timeout(IDLE);
+            server.serve(service).await
         }
-        None => axum_server::from_tcp(listener)?.handle(handle).serve(service).await,
+        None => {
+            let mut server = axum_server::from_tcp(listener)?
+                .handle(handle)
+                .first_request_timeout(FIRST_REQUEST);
+            server.http_builder().http1().header_read_timeout(IDLE);
+            server.serve(service).await
+        }
     }
 }

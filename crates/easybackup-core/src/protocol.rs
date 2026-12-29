@@ -259,6 +259,12 @@ pub struct ServerStats {
     pub object_bytes: u64,
 }
 
+/// How many chunks one `chunks/missing` may name.
+pub const MAX_ASKED_CHUNKS: usize = 10_000;
+
+/// The largest manifest the server accepts, enough for a few million files.
+pub const MAX_MANIFEST_BYTES: usize = 512 * 1024 * 1024;
+
 /// How many chunks one `chunks/check` may name: the server reads all of them
 /// before it answers.
 pub const MAX_CHECKED_CHUNKS: usize = 64;

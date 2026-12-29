@@ -49,7 +49,10 @@ Changes apply within seconds. Removing a job keeps the backups it made.
 `--exclude` takes a pattern, and can be repeated. `?` stands for one character,
 `*` for any number within one part of a path, and `**` for whole directories. A
 pattern without `/` matches names at any depth, so `--exclude node_modules` leaves
-out every directory of that name.
+out every directory of that name, with everything in it.
+
+Files that cannot be read are left out as well. `job list` says how many, and
+`job run` names them.
 
 ## The agent
 
@@ -62,12 +65,15 @@ registers it with systemd, launchd or the Windows Task Scheduler, and
   back.
 - A failed run is tried again after 5 minutes, then at growing intervals of up to
   an hour. `job list` shows the error.
+- A job fails if there is nothing in its directory, so a disk that is not mounted
+  does not pass for a good backup.
 - Jobs run one at a time.
 
 !!! note "On macOS"
     Documents, Desktop and similar folders are protected. Give the `easybackup`
     program **Full Disk Access** under **System Settings → Privacy & Security**,
-    or those jobs fail.
+    or their files are left out. After an upgrade, check with `job list` that nothing
+    is skipped; if it is, remove `easybackup` there and add it again.
 
 On Linux, `agent install` needs systemd. With another init system, have it run
 `easybackup agent run`.

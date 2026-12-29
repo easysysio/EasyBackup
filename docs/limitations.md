@@ -15,7 +15,8 @@ Read this before you rely on EasyBackup for anything you cannot afford to lose.
 ## What a snapshot records
 
 - **Contents, permissions, modification times and symlinks.** Owners, ACLs, extended
-  attributes and creation times are not stored.
+  attributes and creation times are not stored, and setuid and setgid bits are not
+  restored.
 - **Hard links** come back as separate files, and **sparse files** at full size.
 - **Sockets, pipes and devices** are skipped.
 - **Files that change while they are read** can be captured half old and half new.
@@ -32,6 +33,10 @@ Read this before you rely on EasyBackup for anything you cannot afford to lose.
 - **Every run reads every file,** even when nothing changed. It sends only what is
   new.
 - **One file at a time,** with no limit on bandwidth.
+- **Very large backups have to be split.** The list of files of one backup can have
+  up to 512 MiB, enough for a few million files. Beyond that, make several jobs.
+- **An empty directory cannot be backed up.** The job fails, as this mostly means that
+  a disk is not mounted.
 
 ## People and access
 
