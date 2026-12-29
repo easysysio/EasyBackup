@@ -1,0 +1,114 @@
+# EasyBackup website and documentation — https://easybackup.easysys.io
+#
+# Same design as easysys.io. The landing page (docs/index.md) is drawn with the
+# EasySYS `es-*` components copied into stylesheets/easysys.css; the
+# documentation pages keep Material's navigation and search, themed with the
+# same tokens in stylesheets/easybackup.css. The pages live beside the code they
+# describe, so a feature and its documentation land in one commit.
+#
+# Build:   pip install -r docs-requirements.txt && mkdocs serve
+# Deploy:  ./deploy.sh   (on the host that serves the site)
+
+site_name: EasyBackup
+site_url: https://easybackup.easysys.io/
+site_description: Back up Linux, macOS and Windows machines to one server of your own, on a schedule, encrypted in transit and stored only once.
+repo_url: https://github.com/easysysio/EasyBackup
+repo_name: easysysio/EasyBackup
+copyright: >
+  MIT licensed · part of the EasySYS suite · Contact <a href="mailto:support@easysys.io">support@easysys.io</a> ·
+  <a href="https://easysys.io/privacy/">Privacy</a>
+
+nav:
+  - Home: index.md
+  - Documentation:
+      - Installation: install.md
+      - Getting started: getting-started.md
+      - Scheduled backups: schedules.md
+      - Restoring files: restore.md
+      - The web page: web.md
+      - People and machines: users.md
+      - The server: server.md
+      - Command line: commands.md
+      - Security: security.md
+      - Limitations: limitations.md
+      - Protocol: protocol.md
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/favicon.png
+  font:
+    text: Inter
+    code: Roboto Mono
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.path
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - search.share
+    - content.code.copy
+    - content.code.annotate
+
+markdown_extensions:
+  - attr_list
+  - md_in_html
+  - admonition
+  - tables
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+
+plugins:
+  - search
+  - glightbox
+  # Serves the fonts and other external assets from this site, downloaded at
+  # build time, so visitors' browsers don't contact Google Fonts or CDNs.
+  - privacy
+
+extra:
+  # No analytics, and so no cookie banner. The other product sites have both;
+  # copy `analytics`, `consent` and javascripts/consent.js from EasyVault once
+  # this site has a Google Analytics property of its own.
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/easysysio/EasyBackup
+    - icon: fontawesome/solid/globe
+      link: https://easysys.io
+    - icon: fontawesome/brands/discord
+      link: https://discord.gg/easysys
+
+extra_css:
+  # Bump ?v= whenever a stylesheet changes so browsers fetch the new file
+  # instead of serving a cached copy.
+  - stylesheets/easysys.css?v=1
+  - stylesheets/easybackup.css?v=1
+
+extra_javascript:
+  # The landing page's light/dark button flips the theme's own switch.
+  - javascripts/theme-toggle.js?v=1

@@ -1,0 +1,11 @@
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="EasyBackup">
+  <!-- Hexagon badge with rounded corners (stroke trick), the brand blue
+       (#2C7BE0), as EasyNAS's logo -->
+  <polygon points="86,256 171,109 341,109 426,256 341,403 171,403"
+           fill="#2C7BE0" stroke="#2C7BE0" stroke-width="34" stroke-linejoin="round"/>
+  <!-- The arrow into a tray of the client's icon (packaging/icon.png), in white -->
+  <g transform="translate(142 142) scale(9.5)" fill="none" stroke="#ffffff"
+     stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3v11M7.5 10l4.5 4.5 4.5-4.5M4 13v5a2 2 0 002 2h12a2 2 0 002-2v-5"></path>
+  </g>
+</svg>

@@ -25,3 +25,7 @@ target
 
 # Default data directory of a locally run server
 easybackup-data/
+
+# Built website: mkdocs output, and what its privacy plugin downloads
+/site/
+.cache/

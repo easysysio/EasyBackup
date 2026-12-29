@@ -3,6 +3,8 @@
 Back up files from any machine to one central server, and restore them from a
 desktop window or the command line.
 
+Website and documentation: [easybackup.easysys.io](https://easybackup.easysys.io)
+
 EasyBackup is a client/server backup tool written in Rust. Files are split into
 content-defined chunks, addressed by their BLAKE3 hash, and only chunks the
 server does not already hold are uploaded — so the second backup of a large

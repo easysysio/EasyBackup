@@ -1,0 +1,75 @@
+# The web page
+
+Open the server's address in a browser, such as `https://backup.lan:8787`, and
+sign in. With the certificate the server made for itself, the browser warns that
+it does not know the server; compare the SHA-256 fingerprint in the certificate's
+details before you continue.
+
+A session ends after two hours without use, or twelve in all.
+
+![The Overview tab, with one machine that stopped backing up](assets/screenshots/overview.jpg)
+
+| Tab | What it is for |
+| --- | --- |
+| **Overview** | Late machines, storage totals, old backups, compression |
+| **Repositories** | What is kept of each machine |
+| **Snapshots** | Browse a backup, filter it, download files, delete it |
+| **Clients** | Add and revoke machines, and see when each last backed up |
+| **Users** | Add and remove people, reset passwords |
+
+Only administrators see the server's totals, **Users**, and anything that deletes
+backups. Everybody else sees their own machines.
+
+The web page cannot start a backup, because a browser cannot read a machine's
+files. Do that [on the machine](schedules.md#back-up-now).
+
+## Late backups
+
+**Overview** starts with the machines that stopped backing up, and since when. A
+machine is late after two days without a backup.
+
+Administrators can choose another number for each machine under **Clients → Late
+after**. Make it longer than the time between its backups, such as 8 days for a
+weekly one. Choose **never** for a machine you only back up by hand.
+
+The server goes by when it received a backup, so a wrong clock on a machine hides
+nothing.
+
+![The Clients tab, with the owner, last backup and late setting of each machine](assets/screenshots/clients.jpg)
+
+## Old backups
+
+Every backup is kept until an administrator decides otherwise:
+
+- **Overview → Old backups** is the rule for every machine without one of its own.
+- **Repositories → Keeps** shows the rule of each machine. Click it to give that
+  one its own.
+
+A rule such as *7 days, 4 weeks and 6 months* keeps the last backup of each of the
+latest seven days, four weeks and six months that have one. It counts separately for
+each directory of each machine, and always keeps the last 24 hours.
+
+Before a rule is saved, the page says how many backups it would delete. They are
+deleted once a day, and their space is free a day later.
+
+- **A machine that stops backing up keeps what it has.** Only days, weeks and
+  months with a backup count.
+- **Malware on a machine cannot push good backups out** by sending many, or by
+  making up dates. It can still replace the backup of the current day, and in time
+  those of later weeks and months, so choose rules that reach back further than a
+  problem may go unnoticed.
+
+## Compression
+
+The server compresses new data before storing it. Administrators choose how hard
+it tries, under **Overview → Compression**:
+
+| Option | Source code shrinks to | Programs shrink to | Speed on one core |
+| --- | --- | --- | --- |
+| Best for speed | 17% | 46% | 600 MB/s |
+| Balanced, the default | 13% | 40% | 150 MB/s |
+| Best for size | 12% | 36% | 8 MB/s |
+
+Measured on an Apple M2; a small server is several times slower. Photos, videos and
+archives are compressed already, so they are stored as they are. Restores are as
+fast with each option.
