@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] — 2026-12-29
+
 ### Added
 
 - A website with documentation, [easybackup.easysys.io](https://easybackup.easysys.io), kept in `docs/` and published with `deploy.sh`. Reading it sends nothing to GitHub or anybody else.
@@ -136,7 +138,8 @@ The first release.
 - A web page for browsing backups, downloading files, and managing users and machines.
 - Installers for 64-bit Windows, macOS (Apple silicon and Intel) and Linux (`.deb` and `.rpm`, x86_64 and arm64).
 
-[Unreleased]: https://github.com/easysysio/EasyBackup/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/easysysio/EasyBackup/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/easysysio/EasyBackup/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/easysysio/EasyBackup/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/easysysio/EasyBackup/compare/v0.1.0...v0.1.2
 [0.1.0]: https://github.com/easysysio/EasyBackup/releases/tag/v0.1.0
