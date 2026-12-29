@@ -35,6 +35,9 @@ nav:
 
 theme:
   name: material
+  # overrides/partials/source.html: the GitHub link, without asking GitHub for
+  # the version and stars from the visitor's browser.
+  custom_dir: overrides
   logo: assets/logo.svg
   favicon: assets/favicon.png
   font:

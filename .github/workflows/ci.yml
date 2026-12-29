@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     # Text and the website, which no test covers.
-    paths-ignore: ["**.md", "docs/**", "mkdocs.yml", "docs-requirements.txt", "deploy.sh"]
+    paths-ignore: ["**.md", "docs/**", "overrides/**", "mkdocs.yml", "docs-requirements.txt", "deploy.sh"]
   pull_request:
 
 # Every action, in all workflows, is pinned to a commit, with its release beside

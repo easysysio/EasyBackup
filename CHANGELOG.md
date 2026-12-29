@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A website with documentation, [easybackup.easysys.io](https://easybackup.easysys.io), kept in `docs/` and published with `deploy.sh`.
+- A website with documentation, [easybackup.easysys.io](https://easybackup.easysys.io), kept in `docs/` and published with `deploy.sh`. Reading it sends nothing to GitHub or anybody else.
 
 ## [0.1.3] — 2026-12-29
 
