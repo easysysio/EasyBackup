@@ -370,6 +370,9 @@ dialog {
   max-width: none;
 }
 
+dialog select {
+  width: 100%;
+}
 dialog::backdrop {
   background: rgb(0 0 0 / 45%);
 }

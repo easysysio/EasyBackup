@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Old backups can be deleted automatically: keep the last ones of so many days, weeks and months, for all machines or for one.
+- The web page shows how many backups are kept of each machine, and says how many a new rule would delete before it applies.
+
 ### Security
 
 - The build uses the exact code of each GitHub action that was checked, rather than whatever its version tag points to.
@@ -16,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Cleaned up the web page and the build scripts where SonarQube suggested it.
 - SonarQube analyses every push to `main`.
+
+### Fixed
+
+- On the web page, confirming right after cancelling something else could do nothing.
 
 ## [0.1.2] — 2026-12-28
 

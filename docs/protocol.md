@@ -85,7 +85,16 @@ whatever name it carries, and refuse any other.
 | `GET` | `/v1/repos/{repo}/snapshots/{id}` | — | `Snapshot` |
 | `DELETE` | `/v1/repos/{repo}/snapshots/{id}` | — | `204`; administrators |
 | `GET` | `/v1/repos/{repo}/snapshots/{id}/file?path=…` | — | one file, reassembled and streamed |
+| `GET` | `/v1/retention` | — | `RetentionRules`; administrators |
+| `PUT` | `/v1/retention` | `RetentionRules`, all of them | `204`; administrators. Deletes nothing until the next daily run |
+| `POST` | `/v1/retention/preview` | `RetentionRules` | `{"due": 12, "snapshots": 90}`: how many they would delete now; administrators |
 | `POST` | `/v1/maintenance/gc` | — | `GcReport`; administrators |
+
+`RetentionRules` is `{"default": {"daily": 7, "weekly": 4, "monthly": 6}, "repos":
+{"archive": null}}`: a rule for each repository named in `repos`, and `default`
+for the others. `null` keeps every snapshot, and is the default until it is set.
+`RepoInfo` has the rule that applies to it as `retention`. Rules go by the time in
+a snapshot's id, which the server assigns, and not by `created_at`.
 
 At most 10 000 hashes may be asked about in one `chunks/missing` call. Chunk
 uploads are limited to the server's `max_chunk_bytes` (8 MiB by default, reported

@@ -32,6 +32,8 @@
 //! Administrators see every repository, clients the one they belong to, and
 //! other people the ones they own.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +179,43 @@ pub struct RepoInfo {
     /// RFC 3339 timestamp of the most recent snapshot, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_snapshot: Option<String>,
+    /// How many snapshots are kept; all of them if left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<Retention>,
+}
+
+/// How many snapshots to keep of each folder of a machine: the last one of each
+/// of this many days, weeks and months. Nothing else survives its first day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retention {
+    pub daily: u32,
+    pub weekly: u32,
+    pub monthly: u32,
+}
+
+/// `GET` and `PUT /v1/retention`: what happens to old snapshots.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionRules {
+    /// For every repository without a rule of its own; `None` keeps everything.
+    pub default: Option<Retention>,
+    /// Here too, `None` keeps everything.
+    #[serde(default)]
+    pub repos: BTreeMap<String, Option<Retention>>,
+}
+
+impl RetentionRules {
+    pub fn for_repo(&self, repo: &str) -> Option<Retention> {
+        self.repos.get(repo).copied().unwrap_or(self.default)
+    }
+}
+
+/// `POST /v1/retention/preview`: what rules would delete if they applied now.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetentionPreview {
+    pub due: u64,
+    pub snapshots: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

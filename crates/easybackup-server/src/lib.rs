@@ -4,6 +4,7 @@
 pub mod api;
 pub mod auth;
 pub mod credentials;
+pub mod retention;
 pub mod serve;
 pub mod store;
 pub mod tls;

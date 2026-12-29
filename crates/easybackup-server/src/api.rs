@@ -17,8 +17,8 @@ use easybackup_core::manifest::{EntryKind, PROTOCOL_VERSION, Snapshot, SnapshotS
 use easybackup_core::protocol::{
     ChangePasswordRequest, ClientInfo, ErrorBody, GcReport, Identity, MAX_CHECKED_CHUNKS,
     MissingChunksRequest, MissingChunksResponse, NewClientRequest, NewClientResponse,
-    NewUserRequest, RegisterRequest, RepoInfo, ServerInfo, ServerStats, SetOwnerRequest,
-    SetPasswordRequest, SignInRequest, UserInfo,
+    NewUserRequest, RegisterRequest, RepoInfo, RetentionPreview, RetentionRules, ServerInfo,
+    ServerStats, SetOwnerRequest, SetPasswordRequest, SignInRequest, UserInfo,
 };
 
 use crate::auth::{Auth, Principal, Refusal, SESSION_COOKIE, SignInError};
@@ -76,6 +76,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/repos/{repo}/chunks/check", post(check_chunks))
         .route("/v1/repos/{repo}/snapshots/{id}", get(get_snapshot).delete(delete_snapshot))
         .route("/v1/repos/{repo}/snapshots/{id}/file", get(download_file))
+        .route("/v1/retention", get(retention).put(set_retention))
+        .route("/v1/retention/preview", post(preview_retention))
         .route("/v1/maintenance/gc", post(collect_garbage));
 
     let protected = chunks
@@ -779,6 +781,35 @@ async fn delete_snapshot(
     blocking(state, move |store| store.delete_snapshot(&in_repo, &deleted)).await?;
     tracing::info!(repo, snapshot = id, "snapshot deleted by {admin}");
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn retention(
+    State(state): State<AppState>,
+    _: Admin,
+) -> Result<Json<RetentionRules>, ApiError> {
+    blocking(state, |store| store.retention()).await.map(Json)
+}
+
+/// Deletes nothing itself: the rules apply with the next daily run, which leaves
+/// time to correct a mistake.
+async fn set_retention(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Json(rules): Json<RetentionRules>,
+) -> Result<StatusCode, ApiError> {
+    let new = rules.clone();
+    blocking(state, move |store| store.set_retention(&new)).await?;
+    tracing::info!(?rules, "how many snapshots to keep was set by {admin}");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn preview_retention(
+    State(state): State<AppState>,
+    _: Admin,
+    Json(rules): Json<RetentionRules>,
+) -> Result<Json<RetentionPreview>, ApiError> {
+    let (due, snapshots) = blocking(state, move |store| store.due(&rules)).await?;
+    Ok(Json(RetentionPreview { due: due.len() as u64, snapshots }))
 }
 
 async fn collect_garbage(

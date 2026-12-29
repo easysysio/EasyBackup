@@ -1125,3 +1125,42 @@ fn people_register_machines_and_see_only_their_own() {
     assert_eq!(names("/v1/snapshots", "repo", &anna), ["annas"]);
     assert!(register("anna", "annas", None).is_ok());
 }
+
+#[test]
+fn only_administrators_decide_which_old_backups_are_deleted() {
+    let server = TestServer::start();
+    let source = make_source();
+    let client = server.client();
+    backup::backup(&client, &options("laptop", source.path()), &mut |_| {}).expect("backup");
+    let machine = server.auth.credentials.add_client("laptop", "laptop", None).expect("client").1;
+
+    let url = |path: &str| format!("http://{}{path}", server.address);
+    let rules = r#"{"default":{"daily":7,"weekly":4,"monthly":6},"repos":{"archive":null}}"#;
+    let put = |token: &str, body: &str| {
+        browser()
+            .put(url("/v1/retention"))
+            .header("Authorization", format!("Bearer {token}"))
+            .content_type("application/json")
+            .send(body)
+            .expect("send")
+            .status()
+            .as_u16()
+    };
+    assert_eq!(put(&machine, rules), 403);
+    assert_eq!(put(TOKEN, r#"{"default":{"daily":0,"weekly":0,"monthly":0},"repos":{}}"#), 400);
+    assert_eq!(put(TOKEN, r#"{"default":null,"repos":{"../x":null}}"#), 400);
+    assert_eq!(put(TOKEN, rules), 204);
+
+    let get = |token: &str, path: &str| {
+        browser()
+            .get(url(path))
+            .header("Authorization", format!("Bearer {token}"))
+            .call()
+            .expect("send")
+    };
+    assert_eq!(get(&machine, "/v1/retention").status(), 403);
+    assert_eq!(get(TOKEN, "/v1/retention").body_mut().read_to_string().expect("body"), rules);
+    // A machine may know what is kept of its own.
+    let repos = get(&machine, "/v1/repos").body_mut().read_to_string().expect("body");
+    assert!(repos.contains(r#""retention":{"daily":7"#), "{repos}");
+}

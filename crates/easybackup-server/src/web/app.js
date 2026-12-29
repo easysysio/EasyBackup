@@ -18,6 +18,8 @@ const state = {
   clients: [],
   users: [],
   repos: [],
+  // What administrators set for old backups; null for everybody else.
+  retention: null,
   snapshots: [],
   manifest: null,
   entryFilter: "",
@@ -102,7 +104,10 @@ function confirmAction(title, body) {
       resolve(confirmed);
     };
     const onClick = (event) => finish(event.currentTarget.value === "confirm");
-    const onClose = () => finish(dialog.returnValue === "confirm");
+    const onClose = () => {
+      // One that arrives while the dialog is open is about the question before.
+      if (!dialog.open) finish(dialog.returnValue === "confirm");
+    };
     const onCancel = () => finish(false);
 
     for (const button of buttons) button.addEventListener("click", onClick);
@@ -159,6 +164,7 @@ function showSignIn(message) {
   // Nothing of the last session may stay behind on the page.
   state.who = null;
   state.manifest = null;
+  state.retention = null;
   byId("who").textContent = "";
   byId("snapshot-detail").hidden = true;
   for (const id of ["stats", "repos-table", "snapshots-table", "entries-table", "clients-table", "users-table", "repo-filter"]) {
@@ -166,6 +172,7 @@ function showSignIn(message) {
   }
   if (byId("token-dialog").open) closeTokenDialog();
   if (byId("password-dialog").open) closePasswordDialog();
+  if (byId("retention-dialog").open) byId("retention-dialog").close();
   byId("user-form").reset();
   byId("change-password").hidden = true;
   byId("password").value = "";
@@ -358,6 +365,16 @@ function renderRepos() {
       el("td", { class: "numeric", text: String(repo.snapshots) }),
       el("td", { text: formatTime(repo.latest_snapshot) }),
       el("td", {}, [
+        state.who.admin
+          ? el("button", {
+              class: "link",
+              title: "Change what is kept",
+              text: describeRetention(repo.retention),
+              onclick: () => openRetentionDialog(repo.name),
+            })
+          : el("span", { text: describeRetention(repo.retention) }),
+      ]),
+      el("td", {}, [
         el("button", {
           class: "link",
           text: "Show snapshots",
@@ -370,7 +387,7 @@ function renderRepos() {
       ]),
     ]),
   );
-  byId("repos-table").replaceChildren(table(withOwner(["Repository", "Snapshots", "Latest", ""]), rows));
+  byId("repos-table").replaceChildren(table(withOwner(["Repository", "Snapshots", "Latest", "Keeps", ""]), rows));
 }
 
 function renderRepoFilter() {
@@ -507,18 +524,21 @@ function renderEntries() {
 // ---- actions --------------------------------------------------------------
 
 async function loadEverything() {
-  const [stats, repos, clients, users] = await Promise.all([
+  const [stats, retention, repos, clients, users] = await Promise.all([
     state.who.admin ? apiJson("/v1/stats") : null,
+    state.who.admin ? apiJson("/v1/retention") : null,
     apiJson("/v1/repos"),
     apiJson("/v1/clients"),
     managesUsers() ? apiJson("/v1/users") : [],
   ]);
+  state.retention = retention;
   state.repos = repos;
   state.clients = clients;
   state.users = users;
   renderClients();
   renderUsers();
   renderStats(stats);
+  renderRetention();
   renderRepos();
   renderRepoFilter();
   await loadSnapshots();
@@ -778,6 +798,109 @@ byId("password-form").addEventListener("submit", async (event) => {
   } catch (failure) {
     error.textContent = failure.message;
     error.hidden = false;
+  }
+});
+
+// ---- old backups ----------------------------------------------------------
+
+function describeRetention(keep) {
+  if (!keep) return "every backup";
+  return [
+    [keep.daily, "day"],
+    [keep.weekly, "week"],
+    [keep.monthly, "month"],
+  ]
+    .filter(([count]) => count > 0)
+    .map(([count, unit]) => `${count} ${unit}${count === 1 ? "" : "s"}`)
+    .join(", ");
+}
+
+function renderRetention() {
+  if (!state.retention) return;
+  const keep = state.retention.default;
+  byId("retention-default").textContent = keep
+    ? `Keeps the last backup of each of the latest ${describeRetention(keep)}.`
+    : "Keeps every backup, until the disk is full.";
+}
+
+// Which repository the dialog is about; null for all without a rule of their own.
+let retentionFor = null;
+
+function openRetentionDialog(repo) {
+  const { default: shared, repos } = state.retention;
+  const own = repo !== null && Object.hasOwn(repos, repo);
+  const keep = own ? repos[repo] : shared;
+  retentionFor = repo;
+  byId("retention-title").textContent = repo ? `Old backups of ${repo}` : "Old backups";
+  byId("retention-error").hidden = true;
+  const same = byId("retention-same");
+  same.hidden = same.disabled = repo === null;
+  same.textContent = `The same as other machines: ${describeRetention(shared)}`;
+  let mode = keep ? "some" : "all";
+  if (repo !== null && !own) mode = "default";
+  byId("retention-mode").value = mode;
+  const { daily, weekly, monthly } = keep || { daily: 7, weekly: 4, monthly: 6 };
+  byId("retention-daily").value = daily;
+  byId("retention-weekly").value = weekly;
+  byId("retention-monthly").value = monthly;
+  showRetentionCounts();
+  byId("retention-dialog").showModal();
+}
+
+function showRetentionCounts() {
+  const some = byId("retention-mode").value === "some";
+  byId("retention-counts").hidden = !some;
+  // Hidden fields must not keep the form from being sent.
+  for (const input of byId("retention-counts").querySelectorAll("input")) input.disabled = !some;
+}
+
+byId("retention-mode").addEventListener("change", showRetentionCounts);
+byId("retention-change").addEventListener("click", () => openRetentionDialog(null));
+byId("retention-cancel").addEventListener("click", () => byId("retention-dialog").close());
+byId("retention-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.target.querySelector("button[type=submit]");
+  const mode = byId("retention-mode").value;
+  const keep =
+    mode === "some"
+      ? {
+          daily: Number(byId("retention-daily").value),
+          weekly: Number(byId("retention-weekly").value),
+          monthly: Number(byId("retention-monthly").value),
+        }
+      : null;
+  const repo = retentionFor;
+  button.disabled = true;
+  try {
+    // The latest, as another administrator may have changed something else.
+    const rules = await apiJson("/v1/retention");
+    if (repo === null) rules.default = keep;
+    else if (mode === "default") delete rules.repos[repo];
+    else rules.repos[repo] = keep;
+
+    const body = JSON.stringify(rules);
+    const { due, snapshots } = await apiJson("/v1/retention/preview", { method: "POST", body });
+    byId("retention-dialog").close();
+    if (due > 0) {
+      const confirmed = await confirmAction(
+        "Delete old backups?",
+        `With this, ${due} of the ${snapshots} backups on this server are old enough to be ` +
+          "deleted. That happens within a day, and cannot be undone.",
+      );
+      if (!confirmed) return;
+    }
+    await api("/v1/retention", { method: "PUT", body });
+    toast("Saved");
+    await loadEverything();
+  } catch (error) {
+    if (byId("retention-dialog").open) {
+      byId("retention-error").textContent = error.message;
+      byId("retention-error").hidden = false;
+    } else if (error.message !== "unauthorized") {
+      toast(error.message, true);
+    }
+  } finally {
+    button.disabled = false;
   }
 });
 

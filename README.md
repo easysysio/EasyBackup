@@ -341,11 +341,34 @@ the way it does in `.gitignore`.
 collection spares any chunk a backup used in the last day, so it is safe to run
 while another machine is mid-backup.
 
+## Old backups
+
+Every backup is kept until an administrator decides otherwise, on the web page:
+
+- **Overview → Old backups** is for every machine without a rule of its own.
+- The **Keeps** column under **Repositories** shows the rule for each; click it to
+  give that one a rule of its own.
+
+A rule such as *7 days, 4 weeks and 6 months* keeps the last backup of each of
+the latest seven days, four weeks and six months that have one, separately for
+each folder of each machine, and everything from the last 24 hours. What it does
+not cover is deleted, once a day, starting an hour after the server does; the
+space is free a day later, unless other backups use the same data. Saving a rule
+first says how many backups it would delete.
+
+- **A machine that stops backing up keeps what it has.** Only days, weeks and
+  months with a backup count.
+- **Malware on a machine cannot push good backups out** by sending many, or by
+  making up dates: the server goes by when it received them itself. It can still
+  replace the backup of the current day, and in time of later weeks and months,
+  so choose rules that reach back further than a problem may go unnoticed.
+- **Days end at midnight where the server is.**
+
 ## People and machines
 
 | | Signs in with | Can do |
 | --- | --- | --- |
-| **Administrator** — a person | name and password, on the web page | Everything, on every machine: browse, download, delete snapshots, collect garbage, manage users and clients |
+| **Administrator** — a person | name and password, on the web page | Everything, on every machine: browse, download, delete snapshots, decide what happens to old ones, collect garbage, manage users and clients |
 | **User** — a person | name and password, on the web page | Add machines, browse and download *their* backups, and revoke them. Other people's machines do not exist for them |
 | **Client** — a machine | its own token, kept in its config file | Back up to and restore from *one* repository. It cannot delete anything or see other repositories |
 
@@ -387,8 +410,8 @@ or twelve in all. With the generated certificate
 the browser warns that it does not know the server; compare the SHA-256
 fingerprint in its certificate details before continuing.
 
-The page has these tabs: **Overview** (storage totals and garbage collection),
-**Repositories**, **Snapshots** (browse a snapshot's contents, filter it,
+The page has these tabs: **Overview** (storage totals, old backups and garbage collection),
+**Repositories** (what is kept of each), **Snapshots** (browse a snapshot's contents, filter it,
 download individual files, forget a snapshot), **Clients** (add and revoke
 machines, and see when each was last heard from), and **Users** (add and remove
 people, reset passwords). Only administrators see **Users**, the server's totals
@@ -438,6 +461,7 @@ Everything the server owns lives under one directory:
 <data>/objects/<first two hex digits>/<hash>   chunk contents, BLAKE3-addressed
 <data>/repos/<repo>/snapshots/<id>.json        full manifests
 <data>/repos/<repo>/index/<id>.json            summaries, for fast listings
+<data>/retention.json                          how many backups to keep
 <data>/tmp/                                    new data on its way to the disk
 <data>/damaged/                                chunks found damaged, set aside
 <data>/tls/                                    generated certificate and private key
@@ -561,10 +585,9 @@ anything you cannot afford to lose.
 
 **Managing snapshots**
 
-- **No retention policies.** `forget` deletes one snapshot at a time; there is
-  no "keep the last 7 daily, 4 weekly". Scheduled jobs therefore add snapshots
-  forever. Unchanged data costs nothing extra, but changed and deleted files are
-  kept until you forget the snapshots that hold them.
+- **Old backups are kept until you set a rule.** Unchanged data costs nothing
+  extra, but changed and deleted files stay for as long as a snapshot holds them.
+  Rules are set on the web page or through the API; there is no command for them.
 - **No repository deletion or renaming**, and no way to move a snapshot between
   repositories.
 - **No diff between snapshots**, and no mount or FUSE view of one.

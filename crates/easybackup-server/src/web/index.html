@@ -83,6 +83,16 @@
       <section id="tab-overview" class="panel" role="tabpanel">
         <div id="stats" class="stat-grid"></div>
         <div class="card" data-needs="admin">
+          <h2>Old backups</h2>
+          <p id="retention-default"></p>
+          <p class="muted">
+            This is for every machine without a rule of its own; click what one keeps under
+            Repositories to set that. Old backups are deleted once a day, and their space is
+            free a day later.
+          </p>
+          <button id="retention-change" type="button">Change…</button>
+        </div>
+        <div class="card" data-needs="admin">
           <h2>Maintenance</h2>
           <p class="muted">
             Garbage collection deletes chunks that no snapshot references any more. Chunks
@@ -210,6 +220,45 @@
         <menu>
           <button id="password-cancel" type="button" class="ghost">Cancel</button>
           <button type="submit" class="primary">Change</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="retention-dialog">
+      <form id="retention-form">
+        <h2 id="retention-title">Old backups</h2>
+        <label class="field">
+          What to keep
+          <select id="retention-mode">
+            <option value="default" id="retention-same"></option>
+            <option value="all">Every backup</option>
+            <option value="some">Only some old backups</option>
+          </select>
+        </label>
+        <div id="retention-counts">
+          <div class="form-row">
+            <label class="field">
+              Days
+              <input id="retention-daily" type="number" min="0" max="1000" required />
+            </label>
+            <label class="field">
+              Weeks
+              <input id="retention-weekly" type="number" min="0" max="1000" required />
+            </label>
+            <label class="field">
+              Months
+              <input id="retention-monthly" type="number" min="0" max="1000" required />
+            </label>
+          </div>
+          <p class="muted">
+            Keeps the last backup of each of the latest days, weeks and months that have one,
+            for each folder. Everything from the last 24 hours is kept too.
+          </p>
+        </div>
+        <p id="retention-error" class="error" hidden></p>
+        <menu>
+          <button id="retention-cancel" type="button" class="ghost">Cancel</button>
+          <button type="submit" class="primary">Save</button>
         </menu>
       </form>
     </dialog>

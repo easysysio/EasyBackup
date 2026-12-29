@@ -6,6 +6,7 @@
 //! <data>/repos/<repo>/index/<id>.json            summary, for cheap listings
 //! <data>/tmp/                                    staging for atomic writes
 //! <data>/damaged/<hash>                          chunks that no longer match
+//! <data>/retention.json                          how many snapshots to keep
 //! ```
 //!
 //! Nothing here needs a database: chunk names are their own content addresses,
@@ -26,7 +27,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use easybackup_core::manifest::{Snapshot, SnapshotSummary, validate_hash, validate_repo_name};
-use easybackup_core::protocol::{GcReport, RepoInfo, ServerStats};
+use easybackup_core::protocol::{GcReport, RepoInfo, RetentionRules, ServerStats};
 use easybackup_core::util::new_snapshot_id;
 
 /// Chunks a client uploaded or was told about this recently are never collected,
@@ -41,6 +42,9 @@ const REFRESH_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 /// Staged chunks move to `objects/` once there are this many, or this much.
 const STAGED_CHUNKS: usize = 2048;
 const STAGED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// More than this many days, weeks or months is a typing mistake.
+const MAX_KEPT: u32 = 1000;
 
 /// How many files to wait for at once. Journals write them out together.
 const SYNC_THREADS: usize = 16;
@@ -535,6 +539,10 @@ impl Store {
     }
 
     pub fn repos(&self) -> Result<Vec<RepoInfo>> {
+        let rules = self.retention().unwrap_or_else(|error| {
+            tracing::error!(%error, "keeping every snapshot");
+            RetentionRules::default()
+        });
         let mut repos = Vec::new();
         for name in self.repo_names()? {
             let snapshots = self.list_snapshots(&name)?;
@@ -543,10 +551,51 @@ impl Store {
                 owner: None,
                 latest_snapshot: snapshots.first().map(|s| s.created_at.clone()),
                 snapshots: snapshots.len() as u64,
+                retention: rules.for_repo(&name),
                 name,
             });
         }
         Ok(repos)
+    }
+
+    fn retention_path(&self) -> PathBuf {
+        self.root.join("retention.json")
+    }
+
+    /// Fails if the rules cannot be read, rather than falling back to others.
+    pub fn retention(&self) -> Result<RetentionRules> {
+        let path = self.retention_path();
+        match std::fs::read(&path) {
+            Ok(json) => serde_json::from_slice(&json)
+                .map_err(|source| StoreError::Corrupt { path: path.display().to_string(), source }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RetentionRules::default()),
+            Err(source) => Err(io(format!("could not read {}", path.display()))(source)),
+        }
+    }
+
+    pub fn set_retention(&self, rules: &RetentionRules) -> Result<()> {
+        check_retention(rules)?;
+        let path = self.retention_path();
+        let json = serde_json::to_vec_pretty(rules)
+            .map_err(|source| StoreError::Corrupt { path: path.display().to_string(), source })?;
+        self.write_atomically(&path, &json)
+    }
+
+    /// The snapshots that `rules` would delete now, as repository and id, and how
+    /// many there are in all.
+    pub fn due(&self, rules: &RetentionRules) -> Result<(Vec<(String, String)>, u64)> {
+        check_retention(rules)?;
+        let (now, zone) = (jiff::Timestamp::now(), jiff::tz::TimeZone::system());
+        let (mut due, mut total) = (Vec::new(), 0);
+        for repo in self.repo_names()? {
+            let snapshots = self.list_snapshots(&repo)?;
+            total += snapshots.len() as u64;
+            if let Some(keep) = rules.for_repo(&repo) {
+                let ids = crate::retention::due(&snapshots, keep, now, &zone);
+                due.extend(ids.into_iter().map(|id| (repo.clone(), id)));
+            }
+        }
+        Ok((due, total))
     }
 
     pub fn stats(&self) -> Result<ServerStats> {
@@ -668,6 +717,24 @@ impl Store {
     }
 }
 
+fn check_retention(rules: &RetentionRules) -> Result<()> {
+    for repo in rules.repos.keys() {
+        validate_repo_name(repo).map_err(|e| StoreError::Invalid(e.to_string()))?;
+    }
+    for keep in rules.repos.values().chain([&rules.default]).flatten() {
+        let counts = [keep.daily, keep.weekly, keep.monthly];
+        if counts.iter().all(|count| *count == 0) {
+            return Err(StoreError::Invalid("keep at least one backup".into()));
+        }
+        if counts.iter().any(|count| *count > MAX_KEPT) {
+            return Err(StoreError::Invalid(format!(
+                "keep at most {MAX_KEPT} days, weeks or months, or everything"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Runs `work` for each item, several at a time. All are tried, whatever fails.
 fn at_once<T: Sync>(items: &[T], work: impl Fn(&T) -> Result<()> + Sync) -> Result<()> {
     let next = AtomicUsize::new(0);
@@ -716,6 +783,7 @@ fn sort_newest_first(summaries: &mut [SnapshotSummary]) {
 mod tests {
     use super::*;
     use easybackup_core::manifest::{Entry, EntryKind, PROTOCOL_VERSION, Stats};
+    use easybackup_core::protocol::Retention;
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
@@ -1000,5 +1068,63 @@ mod tests {
         assert_eq!(store.stats().unwrap().objects, STAGED_CHUNKS as u64);
         assert!(lock(&store.staged).chunks.is_empty());
         assert_eq!(lock(&store.staged).bytes, 0);
+    }
+
+    /// Gives a snapshot the id it would have had some days ago.
+    fn backdate(store: &Store, summary: &SnapshotSummary, days: i64) -> String {
+        let time = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * days);
+        let id = format!("{}-{}", time.strftime("%Y%m%dT%H%M%SZ"), &summary.id[17..]);
+        let mut manifest = store.get_snapshot(&summary.repo, &summary.id).unwrap();
+        manifest.id = id.clone();
+        store.delete_snapshot(&summary.repo, &summary.id).unwrap();
+        let path = store.root().join("repos").join(&summary.repo).join("snapshots");
+        std::fs::write(path.join(format!("{id}.json")), serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn old_snapshots_are_deleted_only_where_the_rules_say_so() {
+        let (_dir, store) = store();
+        let hash = blake3::hash(b"abc").to_hex().to_string();
+        store.put_chunk(&hash, b"abc").unwrap();
+        for repo in ["laptop", "archive"] {
+            for days in [0, 100, 200] {
+                let made = store.create_snapshot(repo, snapshot(repo, vec![hash.clone()])).unwrap();
+                backdate(&store, &made, days);
+            }
+        }
+        let count = |repo: &str| store.list_snapshots(repo).unwrap().len();
+
+        crate::retention::clean_up(&store).unwrap();
+        assert_eq!((count("laptop"), count("archive")), (3, 3), "nothing without rules");
+
+        let keep = Some(Retention { daily: 1, weekly: 0, monthly: 0 });
+        let rules = RetentionRules { default: keep, repos: [("archive".into(), None)].into() };
+        store.set_retention(&rules).unwrap();
+        assert_eq!(store.due(&rules).unwrap().0.len(), 2);
+        assert_eq!(count("laptop"), 3, "saving deletes nothing yet");
+
+        crate::retention::clean_up(&store).unwrap();
+        assert_eq!((count("laptop"), count("archive")), (1, 3));
+        crate::retention::clean_up(&store).unwrap();
+        assert_eq!((count("laptop"), count("archive")), (1, 3));
+        assert!(store.has_chunk(&hash));
+    }
+
+    #[test]
+    fn rules_that_cannot_be_read_delete_nothing() {
+        let (dir, store) = store();
+        let hash = blake3::hash(b"abc").to_hex().to_string();
+        store.put_chunk(&hash, b"abc").unwrap();
+        for days in [100, 200] {
+            let made =
+                store.create_snapshot("laptop", snapshot("laptop", vec![hash.clone()])).unwrap();
+            backdate(&store, &made, days);
+        }
+        std::fs::write(dir.path().join("retention.json"), r#"{"default":{"daily":1}}"#).unwrap();
+        assert!(crate::retention::clean_up(&store).is_err());
+        assert_eq!(store.list_snapshots("laptop").unwrap().len(), 2);
+        assert_eq!(store.repos().unwrap().len(), 1);
     }
 }

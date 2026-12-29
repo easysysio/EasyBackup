@@ -11,6 +11,7 @@ use tower_http::trace::TraceLayer;
 use easybackup_server::api::{self, AppState};
 use easybackup_server::auth::{self, Auth};
 use easybackup_server::credentials::CredentialStore;
+use easybackup_server::retention;
 use easybackup_server::serve::serve;
 use easybackup_server::store::Store;
 use easybackup_server::tls::{self, ServerTls};
@@ -205,6 +206,7 @@ async fn main() -> Result<()> {
         fingerprint: fingerprint_to_pin(&args, tls.as_ref()),
     };
 
+    retention::run_daily(state.store.clone());
     let app = api::router(state).layer(TraceLayer::new_for_http());
 
     let listener = std::net::TcpListener::bind(args.listen)
