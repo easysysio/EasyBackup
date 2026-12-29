@@ -218,6 +218,24 @@ pub struct RetentionPreview {
     pub snapshots: u64,
 }
 
+/// How hard the server works to make new data smaller.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Compression {
+    Speed,
+    #[default]
+    Balanced,
+    Size,
+}
+
+/// What administrators can set for the whole server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerSettings {
+    #[serde(default)]
+    pub compression: Compression,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerStats {
     pub repos: u64,

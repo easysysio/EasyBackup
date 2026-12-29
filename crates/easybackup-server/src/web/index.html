@@ -93,6 +93,19 @@
           <button id="retention-change" type="button">Change…</button>
         </div>
         <div class="card" data-needs="admin">
+          <h2>Compression</h2>
+          <select id="compression" aria-label="Compression">
+            <option value="speed">Best for speed</option>
+            <option value="balanced">Balanced</option>
+            <option value="size">Best for size</option>
+          </select>
+          <p id="compression-hint"></p>
+          <p class="muted">
+            This is for new data. What is stored already stays as it is, and restores are fast
+            either way.
+          </p>
+        </div>
+        <div class="card" data-needs="admin">
           <h2>Maintenance</h2>
           <p class="muted">
             Garbage collection deletes chunks that no snapshot references any more. Chunks

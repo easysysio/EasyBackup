@@ -18,7 +18,7 @@ use easybackup_core::protocol::{
     ChangePasswordRequest, ClientInfo, ErrorBody, GcReport, Identity, MAX_CHECKED_CHUNKS,
     MissingChunksRequest, MissingChunksResponse, NewClientRequest, NewClientResponse,
     NewUserRequest, RegisterRequest, RepoInfo, RetentionPreview, RetentionRules, ServerInfo,
-    ServerStats, SetOwnerRequest, SetPasswordRequest, SignInRequest, UserInfo,
+    ServerSettings, ServerStats, SetOwnerRequest, SetPasswordRequest, SignInRequest, UserInfo,
 };
 
 use crate::auth::{Auth, Principal, Refusal, SESSION_COOKIE, SignInError};
@@ -76,6 +76,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/repos/{repo}/chunks/check", post(check_chunks))
         .route("/v1/repos/{repo}/snapshots/{id}", get(get_snapshot).delete(delete_snapshot))
         .route("/v1/repos/{repo}/snapshots/{id}/file", get(download_file))
+        .route("/v1/settings", get(settings).put(set_settings))
         .route("/v1/retention", get(retention).put(set_retention))
         .route("/v1/retention/preview", post(preview_retention))
         .route("/v1/maintenance/gc", post(collect_garbage));
@@ -780,6 +781,20 @@ async fn delete_snapshot(
     let (in_repo, deleted) = (repo.clone(), id.clone());
     blocking(state, move |store| store.delete_snapshot(&in_repo, &deleted)).await?;
     tracing::info!(repo, snapshot = id, "snapshot deleted by {admin}");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn settings(State(state): State<AppState>, _: Admin) -> Json<ServerSettings> {
+    Json(state.store.settings())
+}
+
+async fn set_settings(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Json(new): Json<ServerSettings>,
+) -> Result<StatusCode, ApiError> {
+    blocking(state, move |store| store.set_settings(new)).await?;
+    tracing::info!(settings = ?new, "the settings were changed by {admin}");
     Ok(StatusCode::NO_CONTENT)
 }
 

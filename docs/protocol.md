@@ -85,6 +85,8 @@ whatever name it carries, and refuse any other.
 | `GET` | `/v1/repos/{repo}/snapshots/{id}` | — | `Snapshot` |
 | `DELETE` | `/v1/repos/{repo}/snapshots/{id}` | — | `204`; administrators |
 | `GET` | `/v1/repos/{repo}/snapshots/{id}/file?path=…` | — | one file, reassembled and streamed |
+| `GET` | `/v1/settings` | — | `{"compression": "balanced"}`, or `speed` or `size`; administrators |
+| `PUT` | `/v1/settings` | the same | `204`; administrators. For new data only |
 | `GET` | `/v1/retention` | — | `RetentionRules`; administrators |
 | `PUT` | `/v1/retention` | `RetentionRules`, all of them | `204`; administrators. Deletes nothing until the next daily run |
 | `POST` | `/v1/retention/preview` | `RetentionRules` | `{"due": 12, "snapshots": 90}`: how many they would delete now; administrators |

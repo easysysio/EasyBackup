@@ -1164,3 +1164,59 @@ fn only_administrators_decide_which_old_backups_are_deleted() {
     let repos = get(&machine, "/v1/repos").body_mut().read_to_string().expect("body");
     assert!(repos.contains(r#""retention":{"daily":7"#), "{repos}");
 }
+
+#[test]
+fn only_administrators_choose_the_compression_and_restores_do_not_depend_on_it() {
+    let server = TestServer::start();
+    let machine = server.auth.credentials.add_client("laptop", "laptop", None).expect("client").1;
+    let url = format!("http://{}/v1/settings", server.address);
+    let put = |token: &str, body: &str| {
+        browser()
+            .put(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .content_type("application/json")
+            .send(body)
+            .expect("send")
+            .status()
+            .as_u16()
+    };
+    let get = |token: &str| {
+        browser().get(&url).header("Authorization", format!("Bearer {token}")).call().expect("send")
+    };
+    assert_eq!(put(&machine, r#"{"compression":"size"}"#), 403);
+    assert_eq!(get(&machine).status(), 403);
+    assert!((400..500).contains(&put(TOKEN, r#"{"compression":"most"}"#)));
+    assert_eq!(
+        get(TOKEN).body_mut().read_to_string().expect("body"),
+        r#"{"compression":"balanced"}"#
+    );
+
+    // Each backup adds a file, so the last one has data stored in every way.
+    let source = tempfile::tempdir().expect("tempdir");
+    let client = server.client();
+    let mut contents = Vec::new();
+    for compression in ["speed", "balanced", "size"] {
+        assert_eq!(put(TOKEN, &format!(r#"{{"compression":"{compression}"}}"#)), 204);
+        let text = format!("a line written for {compression}\n").repeat(5000);
+        std::fs::write(source.path().join(compression), &text).expect("write");
+        contents.push((compression, text));
+        backup::backup(&client, &options("laptop", source.path()), &mut |_| {}).expect("backup");
+    }
+    let stored = client.stats().expect("stats").object_bytes;
+    assert!(stored < 5000, "{stored} bytes");
+    let latest = client.snapshots(Some("laptop")).expect("list")[0].id.clone();
+    for (name, text) in contents {
+        let file = browser()
+            .get(format!(
+                "http://{}/v1/repos/laptop/snapshots/{latest}/file?path={name}",
+                server.address
+            ))
+            .header("Authorization", format!("Bearer {machine}"))
+            .call()
+            .expect("send")
+            .body_mut()
+            .read_to_string()
+            .expect("body");
+        assert_eq!(file, text);
+    }
+}

@@ -524,8 +524,9 @@ function renderEntries() {
 // ---- actions --------------------------------------------------------------
 
 async function loadEverything() {
-  const [stats, retention, repos, clients, users] = await Promise.all([
+  const [stats, settings, retention, repos, clients, users] = await Promise.all([
     state.who.admin ? apiJson("/v1/stats") : null,
+    state.who.admin ? apiJson("/v1/settings") : null,
     state.who.admin ? apiJson("/v1/retention") : null,
     apiJson("/v1/repos"),
     apiJson("/v1/clients"),
@@ -538,6 +539,7 @@ async function loadEverything() {
   renderClients();
   renderUsers();
   renderStats(stats);
+  if (settings) renderCompression(settings.compression);
   renderRetention();
   renderRepos();
   renderRepoFilter();
@@ -814,6 +816,31 @@ function describeRetention(keep) {
     .map(([count, unit]) => `${count} ${unit}${count === 1 ? "" : "s"}`)
     .join(", ");
 }
+
+const COMPRESSION_HINTS = {
+  speed: "Takes the least work. For a slow server or a fast network.",
+  balanced: "Takes less space than the fastest, and rarely slows a backup down.",
+  size: "Takes the least space, but large first backups can take many times longer.",
+};
+
+function renderCompression(compression) {
+  state.compression = compression;
+  byId("compression").value = compression;
+  byId("compression-hint").textContent = COMPRESSION_HINTS[compression];
+}
+
+byId("compression").addEventListener("change", async () => {
+  const before = state.compression;
+  const compression = byId("compression").value;
+  renderCompression(compression);
+  try {
+    await api("/v1/settings", { method: "PUT", body: JSON.stringify({ compression }) });
+    toast("Saved");
+  } catch (error) {
+    renderCompression(before);
+    toast(error.message, true);
+  }
+});
 
 function renderRetention() {
   if (!state.retention) return;

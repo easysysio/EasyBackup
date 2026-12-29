@@ -2,11 +2,13 @@
 //!
 //! ```text
 //! <data>/objects/<first two hex digits>/<hash>   chunk contents
+//! <data>/packed/<first two hex digits>/<hash>    the same, compressed
 //! <data>/repos/<repo>/snapshots/<id>.json        full manifest
 //! <data>/repos/<repo>/index/<id>.json            summary, for cheap listings
 //! <data>/tmp/                                    staging for atomic writes
 //! <data>/damaged/<hash>                          chunks that no longer match
 //! <data>/retention.json                          how many snapshots to keep
+//! <data>/settings.json                           how to compress
 //! ```
 //!
 //! Nothing here needs a database: chunk names are their own content addresses,
@@ -18,6 +20,11 @@
 //! would leave an empty file that no later backup replaces. Waiting for the disk
 //! after each chunk would make small files crawl, so chunks gather in `tmp/`, and
 //! move in batches, at the latest before the snapshot that needs them.
+//!
+//! A chunk is compressed if that makes it smaller. Its address is the hash of
+//! what is in it, not of the file, so clients need not know. Compressed ones have
+//! a directory of their own because versions before 0.1.3 would take them for
+//! damaged; this way those just do not see them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -27,7 +34,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use easybackup_core::manifest::{Snapshot, SnapshotSummary, validate_hash, validate_repo_name};
-use easybackup_core::protocol::{GcReport, RepoInfo, RetentionRules, ServerStats};
+use easybackup_core::protocol::{
+    Compression, GcReport, RepoInfo, RetentionRules, ServerSettings, ServerStats,
+};
 use easybackup_core::util::new_snapshot_id;
 
 /// Chunks a client uploaded or was told about this recently are never collected,
@@ -42,6 +51,19 @@ const REFRESH_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 /// Staged chunks move to `objects/` once there are this many, or this much.
 const STAGED_CHUNKS: usize = 2048;
 const STAGED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The levels of zstd. On one core of an Apple M2, these take in about 600, 150
+/// and 8 MB a second, and make programs 46%, 40% and 36% of their size.
+fn level(compression: Compression) -> i32 {
+    match compression {
+        Compression::Speed => 1,
+        Compression::Balanced => 6,
+        Compression::Size => 19,
+    }
+}
+
+/// Where chunks are, as they came and compressed.
+const CHUNK_DIRS: [&str; 2] = ["objects", "packed"];
 
 /// More than this many days, weeks or months is a typing mistake.
 const MAX_KEPT: u32 = 1000;
@@ -104,6 +126,7 @@ pub struct Store {
     settling: Mutex<()>,
     /// Held while a damaged chunk is set aside.
     damage: Mutex<()>,
+    settings: Mutex<ServerSettings>,
 }
 
 /// Chunks that are in `tmp/`, by hash.
@@ -120,7 +143,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Store {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        for dir in ["objects", "repos", "tmp", "damaged"] {
+        for dir in CHUNK_DIRS.into_iter().chain(["repos", "tmp", "damaged"]) {
             let path = root.join(dir);
             std::fs::create_dir_all(&path)
                 .map_err(io(format!("could not create {}", path.display())))?;
@@ -132,7 +155,9 @@ impl Store {
             staged: Mutex::default(),
             settling: Mutex::default(),
             damage: Mutex::default(),
+            settings: Mutex::default(),
         };
+        *lock(&store.settings) = store.read_settings();
         store.recover_staged()?;
         Ok(store)
     }
@@ -144,12 +169,13 @@ impl Store {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name();
-            let hash = name.to_str().and_then(|n| n.strip_suffix(".chunk")?.split('-').next());
+            let hash = name.to_str().and_then(|n| n.split_once('-')).map(|(hash, _)| hash);
             if let Some(hash) = hash
                 && let Ok(data) = std::fs::read(&path)
-                && blake3::hash(&data).to_hex().as_str() == hash
+                && let size = data.len() as u64
+                && contents(hash, data, is_packed(&path)).is_some()
             {
-                self.stage(hash, path, data.len() as u64);
+                self.stage(hash, path, size);
             } else {
                 let _ = std::fs::remove_file(&path);
             }
@@ -161,14 +187,53 @@ impl Store {
         &self.root
     }
 
+    /// The defaults if there are none, or they cannot be read: any will do to
+    /// store data, so that is no reason to refuse backups.
+    fn read_settings(&self) -> ServerSettings {
+        let path = self.settings_path();
+        match std::fs::read(&path) {
+            Ok(json) => serde_json::from_slice(&json).unwrap_or_else(|error| {
+                tracing::error!(path = %path.display(), %error, "using the default settings");
+                ServerSettings::default()
+            }),
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::error!(path = %path.display(), %error, "using the default settings");
+                }
+                ServerSettings::default()
+            }
+        }
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.root.join("settings.json")
+    }
+
+    pub fn settings(&self) -> ServerSettings {
+        *lock(&self.settings)
+    }
+
+    /// What is stored already stays as it is.
+    pub fn set_settings(&self, new: ServerSettings) -> Result<()> {
+        let path = self.settings_path();
+        let json = serde_json::to_vec_pretty(&new)
+            .map_err(|source| StoreError::Corrupt { path: path.display().to_string(), source })?;
+        let mut settings = lock(&self.settings);
+        self.write_atomically(&path, &json)?;
+        *settings = new;
+        Ok(())
+    }
+
     // ---- chunks -----------------------------------------------------------
 
-    fn object_path(&self, hash: &str) -> PathBuf {
-        self.root.join("objects").join(&hash[..2]).join(hash)
+    /// Where a chunk may be: as it came, and compressed.
+    fn object_paths(&self, hash: &str) -> [PathBuf; 2] {
+        CHUNK_DIRS.map(|dir| self.root.join(dir).join(&hash[..2]).join(hash))
     }
 
     pub fn has_chunk(&self, hash: &str) -> bool {
-        validate_hash(hash).is_ok() && (self.is_staged(hash) || self.object_path(hash).exists())
+        validate_hash(hash).is_ok()
+            && (self.is_staged(hash) || self.object_paths(hash).iter().any(|path| path.exists()))
     }
 
     fn is_staged(&self, hash: &str) -> bool {
@@ -192,31 +257,33 @@ impl Store {
     /// Moves the staged chunks to their place once the disk has them.
     fn settle(&self) -> Result<()> {
         let _guard = lock(&self.settling);
-        let batch: Vec<(String, PathBuf, u64)> = lock(&self.staged)
+        let batch: Vec<(String, PathBuf, u64, PathBuf)> = lock(&self.staged)
             .chunks
             .iter()
-            .map(|(hash, (path, size))| (hash.clone(), path.clone(), *size))
+            .map(|(hash, (path, size))| {
+                let [plain, packed] = self.object_paths(hash);
+                let target = if is_packed(path) { packed } else { plain };
+                (hash.clone(), path.clone(), *size, target)
+            })
             .collect();
         if batch.is_empty() {
             return Ok(());
         }
 
         let mut shards = BTreeSet::new();
-        for (hash, ..) in &batch {
-            let shard = self.root.join("objects").join(&hash[..2]);
-            if shards.insert(shard.clone()) {
-                std::fs::create_dir_all(&shard)
+        for shard in batch.iter().filter_map(|(.., target)| target.parent()) {
+            if shards.insert(shard.to_path_buf()) {
+                std::fs::create_dir_all(shard)
                     .map_err(io(format!("could not create {}", shard.display())))?;
             }
         }
 
-        at_once(&batch, |(hash, path, size)| {
-            let target = self.object_path(hash);
+        at_once(&batch, |(hash, path, size, target)| {
             File::options()
                 .append(true)
                 .open(path)
                 .and_then(|file| file.sync_all())
-                .and_then(|()| std::fs::rename(path, &target))
+                .and_then(|()| std::fs::rename(path, target))
                 .map_err(io(format!("could not store {}", target.display())))?;
             let mut staged = lock(&self.staged);
             staged.chunks.remove(hash);
@@ -224,7 +291,7 @@ impl Store {
             Ok(())
         })?;
 
-        shards.insert(self.root.join("objects"));
+        shards.extend(CHUNK_DIRS.map(|dir| self.root.join(dir)));
         at_once(&Vec::from_iter(shards), |shard| sync_dir(shard))
     }
 
@@ -237,7 +304,7 @@ impl Store {
         let mut missing = Vec::new();
         for hash in hashes {
             validate_hash(hash).map_err(|e| StoreError::Invalid(e.to_string()))?;
-            if !self.is_staged(hash) && !self.refresh(&self.object_path(hash)) {
+            if !self.is_staged(hash) && !self.refresh(hash) {
                 missing.push(hash.clone());
             }
         }
@@ -246,7 +313,11 @@ impl Store {
 
     /// Restarts a chunk's grace period. False if the chunk is not there, or
     /// cannot be kept: having the client send it again is always safe.
-    fn refresh(&self, path: &Path) -> bool {
+    fn refresh(&self, hash: &str) -> bool {
+        self.object_paths(hash).iter().any(|path| self.refresh_file(path))
+    }
+
+    fn refresh_file(&self, path: &Path) -> bool {
         let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
             return false;
         };
@@ -272,12 +343,15 @@ impl Store {
         }
 
         let _guard = self.gc_lock.read().unwrap_or_else(|e| e.into_inner());
-        if self.is_staged(hash) || self.refresh(&self.object_path(hash)) {
+        if self.is_staged(hash) || self.refresh(hash) {
             return Ok(false);
         }
+        let packed = pack(data, self.settings().compression);
+        let kind = if packed.is_some() { PACKED } else { "chunk" };
+        let data = packed.as_deref().unwrap_or(data);
         let counter = self.temp_counter.fetch_add(1, Ordering::Relaxed);
         let temp =
-            self.root.join("tmp").join(format!("{hash}-{}-{counter}.chunk", std::process::id()));
+            self.root.join("tmp").join(format!("{hash}-{}-{counter}.{kind}", std::process::id()));
         std::fs::write(&temp, data).map_err(|source| {
             let _ = std::fs::remove_file(&temp);
             io(format!("could not write {}", temp.display()))(source)
@@ -291,24 +365,33 @@ impl Store {
     /// Reads a chunk, and makes sure it is still what was stored.
     pub fn get_chunk(&self, hash: &str) -> Result<Vec<u8>> {
         validate_hash(hash).map_err(|e| StoreError::Invalid(e.to_string()))?;
-        let data = self.read_chunk(hash)?;
-        if blake3::hash(&data).to_hex().as_str() == hash {
-            return Ok(data);
-        }
-        self.set_aside(hash)
+        self.read_chunk(hash)?.or_else(|_| self.set_aside(hash))
     }
 
-    fn read_chunk(&self, hash: &str) -> Result<Vec<u8>> {
+    /// A chunk's contents or, if they are damaged, the file that has them.
+    fn read_chunk(&self, hash: &str) -> Result<std::result::Result<Vec<u8>, PathBuf>> {
         let staged = lock(&self.staged).chunks.get(hash).map(|(path, _)| path.clone());
         // One that is no longer staged has just moved.
-        if let Some(data) = staged.and_then(|path| std::fs::read(path).ok()) {
-            return Ok(data);
+        if let Some(path) = staged
+            && let Ok(data) = std::fs::read(&path)
+            && let Some(data) = contents(hash, data, is_packed(&path))
+        {
+            return Ok(Ok(data));
         }
-        let path = self.object_path(hash);
-        std::fs::read(&path).map_err(|source| match source.kind() {
-            std::io::ErrorKind::NotFound => StoreError::NotFound(format!("chunk {hash}")),
-            _ => StoreError::Io { context: format!("could not read {}", path.display()), source },
-        })
+        let mut damaged = None;
+        for (path, packed) in self.object_paths(hash).into_iter().zip([false, true]) {
+            match std::fs::read(&path) {
+                Ok(data) => match contents(hash, data, packed) {
+                    Some(data) => return Ok(Ok(data)),
+                    None => damaged = Some(path),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(io(format!("could not read {}", path.display()))(source));
+                }
+            }
+        }
+        damaged.map(Err).ok_or_else(|| StoreError::NotFound(format!("chunk {hash}")))
     }
 
     /// Moves a damaged chunk out of the way: while it is there, every backup
@@ -316,11 +399,10 @@ impl Store {
     fn set_aside(&self, hash: &str) -> Result<Vec<u8>> {
         let _guard = lock(&self.damage);
         // Somebody else may have done it, and a backup replaced it, meanwhile.
-        let data = self.read_chunk(hash)?;
-        if blake3::hash(&data).to_hex().as_str() == hash {
-            return Ok(data);
-        }
-        let path = self.object_path(hash);
+        let path = match self.read_chunk(hash)? {
+            Ok(data) => return Ok(data),
+            Err(path) => path,
+        };
         let aside = self.root.join("damaged").join(hash);
         std::fs::rename(&path, &aside)
             .map_err(io(format!("could not set {} aside", path.display())))?;
@@ -674,11 +756,14 @@ impl Store {
         &self,
         mut visit: impl FnMut(&Path, &std::fs::Metadata, &mut T),
     ) -> Result<T> {
-        let objects = self.root.join("objects");
         let mut accumulator = T::default();
-        let shards = std::fs::read_dir(&objects)
-            .map_err(io(format!("could not list {}", objects.display())))?;
-        for shard in shards.flatten() {
+        let mut shards = Vec::new();
+        for dir in CHUNK_DIRS.map(|dir| self.root.join(dir)) {
+            let entries =
+                std::fs::read_dir(&dir).map_err(io(format!("could not list {}", dir.display())))?;
+            shards.extend(entries.flatten());
+        }
+        for shard in shards {
             if !shard.path().is_dir() {
                 continue;
             }
@@ -715,6 +800,26 @@ impl Store {
         })?;
         path.parent().map_or(Ok(()), sync_dir)
     }
+}
+
+/// The extension that compressed chunks have in `tmp/`.
+const PACKED: &str = "zst";
+
+fn is_packed(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == PACKED)
+}
+
+/// Compresses a chunk, unless that saves too little to be worth undoing at each
+/// restore, as with photos, videos and archives.
+fn pack(data: &[u8], compression: Compression) -> Option<Vec<u8>> {
+    let packed = zstd::bulk::compress(data, level(compression)).ok()?;
+    (packed.len() < data.len() - data.len() / 16).then_some(packed)
+}
+
+/// What is in a chunk's file, if it is still what was stored.
+fn contents(hash: &str, data: Vec<u8>, packed: bool) -> Option<Vec<u8>> {
+    let data = if packed { zstd::decode_all(data.as_slice()).ok()? } else { data };
+    (blake3::hash(&data).to_hex().as_str() == hash).then_some(data)
 }
 
 fn check_retention(rules: &RetentionRules) -> Result<()> {
@@ -919,8 +1024,8 @@ mod tests {
 
         // Age the orphan past the grace period.
         let old = filetime::FileTime::from_system_time(SystemTime::now() - GC_GRACE * 2);
-        filetime::set_file_mtime(store.object_path(&orphan_hash), old).unwrap();
-        filetime::set_file_mtime(store.object_path(&referenced_hash), old).unwrap();
+        filetime::set_file_mtime(plain_path(&store, &orphan_hash), old).unwrap();
+        filetime::set_file_mtime(plain_path(&store, &referenced_hash), old).unwrap();
 
         let report = store.collect_garbage().unwrap();
         assert_eq!(report.removed_objects, 1);
@@ -937,7 +1042,7 @@ mod tests {
         store.put_chunk(&hash, &data).unwrap();
         store.settle().unwrap();
         let old = filetime::FileTime::from_system_time(SystemTime::now() - GC_GRACE * 2);
-        filetime::set_file_mtime(store.object_path(&hash), old).unwrap();
+        filetime::set_file_mtime(plain_path(&store, &hash), old).unwrap();
 
         // A backup asks, hears "already here", and skips the upload...
         assert!(store.missing_chunks(std::slice::from_ref(&hash)).unwrap().is_empty());
@@ -982,6 +1087,11 @@ mod tests {
         assert!(!stale.exists());
     }
 
+    /// Where a chunk is that is too short to compress.
+    fn plain_path(store: &Store, hash: &str) -> PathBuf {
+        store.object_paths(hash)[0].clone()
+    }
+
     fn stored(store: &Store, data: &[u8]) -> String {
         let hash = blake3::hash(data).to_hex().to_string();
         store.put_chunk(&hash, data).unwrap();
@@ -996,14 +1106,14 @@ mod tests {
         let hashes = std::slice::from_ref(&hash);
         assert!(store.bad_chunks(hashes).unwrap().is_empty());
 
-        std::fs::write(store.object_path(&hash), b"").unwrap();
+        std::fs::write(plain_path(&store, &hash), b"").unwrap();
         assert_eq!(store.bad_chunks(hashes).unwrap(), hashes);
         assert_eq!(store.missing_chunks(hashes).unwrap(), hashes, "so the client sends it");
         assert!(store.put_chunk(&hash, b"precious").unwrap());
         assert_eq!(store.get_chunk(&hash).unwrap(), b"precious");
 
         store.settle().unwrap();
-        std::fs::write(store.object_path(&hash), b"rotten").unwrap();
+        std::fs::write(plain_path(&store, &hash), b"rotten").unwrap();
         assert!(matches!(store.get_chunk(&hash), Err(StoreError::Damaged(_))));
         assert!(matches!(store.get_chunk(&hash), Err(StoreError::NotFound(_))));
     }
@@ -1015,7 +1125,7 @@ mod tests {
         let before = store.list_snapshots("laptop").unwrap();
         let entry = store.root().join("repos/laptop/index").join(format!("{}.json", before[0].id));
         let old = filetime::FileTime::from_system_time(SystemTime::now() - GC_GRACE * 2);
-        filetime::set_file_mtime(store.object_path(&hash), old).unwrap();
+        filetime::set_file_mtime(plain_path(&store, &hash), old).unwrap();
 
         std::fs::remove_file(&entry).unwrap();
         assert_eq!(store.collect_garbage().unwrap().removed_objects, 0);
@@ -1031,7 +1141,7 @@ mod tests {
         let hash = stored(&store, b"whose am I?");
         let id = store.list_snapshots("laptop").unwrap()[0].id.clone();
         let old = filetime::FileTime::from_system_time(SystemTime::now() - GC_GRACE * 2);
-        filetime::set_file_mtime(store.object_path(&hash), old).unwrap();
+        filetime::set_file_mtime(plain_path(&store, &hash), old).unwrap();
         std::fs::write(store.snapshot_path("laptop", &id).unwrap(), b"{").unwrap();
         assert!(matches!(store.collect_garbage(), Err(StoreError::Corrupt { .. })));
         assert!(store.has_chunk(&hash));
@@ -1042,7 +1152,7 @@ mod tests {
         let (dir, store) = store();
         let hash = blake3::hash(b"sent").to_hex().to_string();
         store.put_chunk(&hash, b"sent").unwrap();
-        assert!(!store.object_path(&hash).exists(), "not before the disk has it");
+        assert!(!plain_path(&store, &hash).exists(), "not before the disk has it");
         assert_eq!(store.get_chunk(&hash).unwrap(), b"sent");
         // Cut off by the power, so that only a part of it was written.
         let cut = blake3::hash(b"cut off").to_hex().to_string();
@@ -1050,7 +1160,7 @@ mod tests {
         drop(store);
 
         let store = Store::open(dir.path()).unwrap();
-        assert!(store.object_path(&hash).exists());
+        assert!(plain_path(&store, &hash).exists());
         assert!(!store.has_chunk(&cut));
         assert_eq!(std::fs::read_dir(store.root().join("tmp")).unwrap().count(), 0);
         store.create_snapshot("laptop", snapshot("laptop", vec![hash])).unwrap();
@@ -1126,5 +1236,95 @@ mod tests {
         assert!(crate::retention::clean_up(&store).is_err());
         assert_eq!(store.list_snapshots("laptop").unwrap().len(), 2);
         assert_eq!(store.repos().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn chunks_are_compressed_when_that_saves_space() {
+        let (dir, store) = store();
+        let text = b"the same line of a log, over and over\n".repeat(20_000);
+        // Hashes look random, so nothing can be made of them.
+        let noise: Vec<u8> =
+            (0..4000u32).flat_map(|n| *blake3::hash(&n.to_le_bytes()).as_bytes()).collect();
+        let (text_hash, noise_hash) = (stored(&store, &text), stored(&store, &noise));
+
+        let [_, packed] = store.object_paths(&text_hash);
+        assert!(packed.metadata().unwrap().len() < text.len() as u64 / 100);
+        assert_eq!(std::fs::read(plain_path(&store, &noise_hash)).unwrap(), noise);
+        assert!(!store.object_paths(&noise_hash)[1].exists());
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.objects, 2);
+        assert!(stats.object_bytes < noise.len() as u64 + text.len() as u64 / 100);
+
+        // Not sent again, not even after a restart, and the same as before.
+        assert!(!store.put_chunk(&text_hash, &text).unwrap());
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.missing_chunks(&[text_hash.clone(), noise_hash.clone()]).unwrap(),
+            [""; 0]
+        );
+        assert_eq!(store.get_chunk(&text_hash).unwrap(), text);
+        assert_eq!(store.get_chunk(&noise_hash).unwrap(), noise);
+    }
+
+    #[test]
+    fn damaged_compressed_chunks_are_found_and_replaced() {
+        let (_dir, store) = store();
+        let text = b"0123456789".repeat(1000);
+        let hash = stored(&store, &text);
+        let [_, packed] = store.object_paths(&hash);
+        let good = std::fs::read(&packed).unwrap();
+        let mut flipped = good.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+
+        let wanted = [hash.clone()];
+        for bad in [&b""[..], b"rotten", &good[..good.len() / 2], &flipped] {
+            std::fs::write(&packed, bad).unwrap();
+            assert_eq!(store.bad_chunks(&wanted).unwrap(), wanted);
+            assert_eq!(store.missing_chunks(&wanted).unwrap(), wanted);
+            assert!(store.put_chunk(&hash, &text).unwrap());
+            store.settle().unwrap();
+            assert_eq!(store.get_chunk(&hash).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn compressed_chunks_outlive_a_restart_and_are_collected() {
+        let (dir, store) = store();
+        let text = b"0123456789".repeat(1000);
+        let hash = blake3::hash(&text).to_hex().to_string();
+        store.put_chunk(&hash, &text).unwrap();
+        assert!(!store.object_paths(&hash)[1].exists(), "not before the disk has it");
+        assert_eq!(store.get_chunk(&hash).unwrap(), text);
+
+        let store = Store::open(dir.path()).unwrap();
+        let [_, packed] = store.object_paths(&hash);
+        assert_eq!(store.get_chunk(&hash).unwrap(), text);
+        let old = filetime::FileTime::from_system_time(SystemTime::now() - GC_GRACE * 2);
+        filetime::set_file_mtime(&packed, old).unwrap();
+        assert_eq!(store.collect_garbage().unwrap().removed_objects, 1);
+        assert!(!packed.exists());
+    }
+
+    #[test]
+    fn each_compression_is_smaller_than_the_one_before() {
+        let (dir, store) = store();
+        assert_eq!(store.settings().compression, Compression::Balanced);
+        // Real text: what the levels save on made-up patterns says little.
+        let text = include_str!("store.rs");
+        let size = |compression| {
+            store.set_settings(ServerSettings { compression }).unwrap();
+            // Each needs contents of its own, or it is there already.
+            let data = format!("{compression:?}\n{text}");
+            let hash = stored(&store, data.as_bytes());
+            assert_eq!(store.get_chunk(&hash).unwrap(), data.as_bytes());
+            store.object_paths(&hash)[1].metadata().unwrap().len()
+        };
+        let sizes = [Compression::Speed, Compression::Balanced, Compression::Size].map(size);
+        assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2], "{sizes:?}");
+
+        let reopened = || Store::open(dir.path()).unwrap().settings().compression;
+        assert_eq!(reopened(), Compression::Size);
+        std::fs::write(dir.path().join("settings.json"), "{").unwrap();
+        assert_eq!(reopened(), Compression::Balanced);
     }
 }

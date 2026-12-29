@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Old backups can be deleted automatically: keep the last ones of so many days, weeks and months, for all machines or for one.
+- The server compresses new data. Administrators choose between best for speed, balanced and best for size.
 - The web page shows how many backups are kept of each machine, and says how many a new rule would delete before it applies.
 
 ### Security

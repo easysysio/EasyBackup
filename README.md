@@ -364,6 +364,24 @@ first says how many backups it would delete.
   so choose rules that reach back further than a problem may go unnoticed.
 - **Days end at midnight where the server is.**
 
+## Compression
+
+The server compresses new data before storing it. Administrators choose how hard
+it tries, under **Overview → Compression**:
+
+| Option | Source code shrinks to | Programs shrink to | Speed on one core |
+| --- | --- | --- | --- |
+| Best for speed | 17% | 46% | 600 MB/s |
+| Balanced, the default | 13% | 40% | 150 MB/s |
+| Best for size | 12% | 36% | 8 MB/s |
+
+Measured on an Apple M2; a small server is several times slower. Photos, videos
+and archives are compressed already, so they are stored as they are. Only new data
+costs this time: later backups send little, and restores are as fast with each.
+
+Do not go back to a version before 0.1.3 afterwards: it does not see compressed
+data, so it cannot restore those backups. Updating again brings them back.
+
 ## People and machines
 
 | | Signs in with | Can do |
@@ -462,6 +480,7 @@ Everything the server owns lives under one directory:
 <data>/repos/<repo>/snapshots/<id>.json        full manifests
 <data>/repos/<repo>/index/<id>.json            summaries, for fast listings
 <data>/retention.json                          how many backups to keep
+<data>/settings.json                           how to compress
 <data>/tmp/                                    new data on its way to the disk
 <data>/damaged/                                chunks found damaged, set aside
 <data>/tls/                                    generated certificate and private key
@@ -530,8 +549,9 @@ anything you cannot afford to lose.
 - **No client-side encryption.** Chunks reach the server as plain bytes and are
   stored that way. Anyone who can read the data directory can read your files.
   Put an encrypted filesystem underneath if that matters.
-- **No compression.** A gigabyte of logs costs a gigabyte, minus whatever
-  deduplication saves.
+- **Compression saves space on the server, not on the network.** The server does
+  it, so data travels as it is. What was stored before 0.1.3, or with another
+  setting, stays the way it is.
 - **No automatic check of old backups.** `easybackup verify` has the server read
   everything a snapshot needs and names what is missing or damaged, but only when
   you run it. Damaged data is set aside, and the next backup stores it again if
