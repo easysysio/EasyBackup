@@ -72,6 +72,7 @@ whatever name it carries, and refuse any other.
 | `GET` | `/v1/clients` | — | `ClientInfo[]`; people |
 | `POST` | `/v1/clients` | `{"name": "…", "repo": "…"}` | `201` with the token, shown only here; people. The caller owns the repository if it is new |
 | `DELETE` | `/v1/clients/{name}` | — | `204`; people |
+| `PUT` | `/v1/clients/{name}/late-after` | `{"days": 2}`, or `0` for never | `204`; administrators. `ClientInfo` has it as `late_after_days`, with `last_backup` by the server's clock, and whether the client is `late` |
 | `PUT` | `/v1/repos/{repo}/owner` | `{"owner": "…"}`, or `null` | `204`; signed-in administrators |
 | `POST` | `/v1/register` | `{"username": "…", "password": "…", "name": "…", "repo": "…"}` | the same as `POST /v1/clients`, on a password instead of a session |
 | `GET` | `/v1/stats` | — | `ServerStats`; administrators |

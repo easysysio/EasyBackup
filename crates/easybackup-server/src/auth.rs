@@ -367,6 +367,10 @@ impl Auth {
                         client.created_at.parse::<Timestamp>().is_ok_and(|made| **seen >= made)
                     })
                     .map(ToString::to_string),
+                late_after_days: client.late_after_days,
+                // Known to the storage, not to the credentials.
+                last_backup: None,
+                late: false,
             })
             .collect())
     }

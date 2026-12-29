@@ -21,6 +21,11 @@ pub const MIN_PASSWORD_CHARS: usize = 10;
 /// Long enough for any passphrase, short enough not to be a way to waste CPU.
 const MAX_PASSWORD_BYTES: usize = 1024;
 
+/// Two, because a daily backup may take longer, or start later, than the day
+/// before.
+const LATE_AFTER_DAYS: u32 = 2;
+const MAX_LATE_AFTER_DAYS: u32 = 1000;
+
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialError {
     #[error("{0}")]
@@ -66,6 +71,13 @@ pub struct ClientRecord {
     /// BLAKE3 of the token. Tokens are random, so they need no slow hash.
     pub token_hash: String,
     pub created_at: String,
+    /// After how many days without a backup it is late; never, if zero.
+    #[serde(default = "late_after_days")]
+    pub late_after_days: u32,
+}
+
+fn late_after_days() -> u32 {
+    LATE_AFTER_DAYS
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -320,6 +332,7 @@ impl CredentialStore {
             repo: repo.to_string(),
             token_hash: hash_token(&token),
             created_at: easybackup_core::util::now_rfc3339(),
+            late_after_days: LATE_AFTER_DAYS,
         };
         self.update(|credentials| {
             if credentials.clients.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
@@ -347,6 +360,24 @@ impl CredentialStore {
                 }
                 None => drop(credentials.owners.remove(repo)),
             }
+            Ok(())
+        })
+    }
+
+    /// Sets after how many days without a backup a client is late; never, if zero.
+    pub fn set_late_after(&self, name: &str, days: u32) -> Result<()> {
+        if days > MAX_LATE_AFTER_DAYS {
+            return Err(CredentialError::Invalid(format!(
+                "choose at most {MAX_LATE_AFTER_DAYS} days, or 0 to not check"
+            )));
+        }
+        self.update(|credentials| {
+            let client = credentials
+                .clients
+                .iter_mut()
+                .find(|client| client.name == name)
+                .ok_or_else(|| CredentialError::NotFound(format!("client `{name}`")))?;
+            client.late_after_days = days;
             Ok(())
         })
     }

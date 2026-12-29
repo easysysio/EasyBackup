@@ -82,6 +82,10 @@
 
       <section id="tab-overview" class="panel" role="tabpanel">
         <div id="stats" class="stat-grid"></div>
+        <div class="card" id="late-card" hidden>
+          <h2 id="late-title"></h2>
+          <div id="late-machines"></div>
+        </div>
         <div class="card" data-needs="admin">
           <h2>Old backups</h2>
           <p id="retention-default"></p>
@@ -156,6 +160,10 @@
             repository. It cannot delete anything; only administrators can.
             <span data-needs="admin">A machine's owner sees it and its backups; other people do
             not, except administrators.</span>
+          </p>
+          <p class="muted" data-needs="admin">
+            <strong>Late after</strong> should be longer than the time between a machine's
+            backups. Choose <em>never</em> for one you only back up by hand.
           </p>
           <div id="clients-table"></div>
         </div>

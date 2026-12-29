@@ -327,6 +327,15 @@ label.inline {
   font-size: 0.85rem;
 }
 
+.late {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.card.warning {
+  border-left: 4px solid var(--danger);
+}
+
 /* Feedback --------------------------------------------------------------- */
 
 .toast {

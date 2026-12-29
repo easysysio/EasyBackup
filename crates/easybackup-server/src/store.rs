@@ -570,6 +570,13 @@ impl Store {
         Ok(ids)
     }
 
+    /// When a repository last got a snapshot. By the server's clock, as a machine
+    /// whose own is wrong could look fine for ever.
+    pub fn last_backup(&self, repo: &str) -> Result<Option<jiff::Timestamp>> {
+        let ids = self.snapshot_ids(&self.repo_dir(repo)?)?;
+        Ok(ids.iter().filter_map(|id| crate::retention::time_of(id)).max())
+    }
+
     /// Summaries across every repository, newest first.
     pub fn list_all_snapshots(&self) -> Result<Vec<SnapshotSummary>> {
         let mut summaries = Vec::new();

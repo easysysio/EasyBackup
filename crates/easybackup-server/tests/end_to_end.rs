@@ -1220,3 +1220,60 @@ fn only_administrators_choose_the_compression_and_restores_do_not_depend_on_it()
         assert_eq!(file, text);
     }
 }
+
+#[test]
+fn machines_that_stop_backing_up_are_shown_as_late() {
+    let server = TestServer::start();
+    let source = make_source();
+    let token = server.auth.credentials.add_client("laptop", "laptop", None).expect("client").1;
+    let url = |path: &str| format!("http://{}{path}", server.address);
+    let laptop = || -> serde_json::Value {
+        let mut answer = browser()
+            .get(url("/v1/clients"))
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .call()
+            .expect("send");
+        let clients: serde_json::Value = answer.body_mut().read_json().expect("json");
+        clients[0].clone()
+    };
+    let set = |token: &str, name: &str, days: u32| {
+        browser()
+            .put(url(&format!("/v1/clients/{name}/late-after")))
+            .header("Authorization", format!("Bearer {token}"))
+            .send_json(serde_json::json!({ "days": days }))
+            .expect("send")
+            .status()
+            .as_u16()
+    };
+
+    assert_eq!(laptop()["late"], false, "it was only just added");
+    assert_eq!(laptop()["late_after_days"], 2);
+    backup::backup(&server.client(), &options("laptop", source.path()), &mut |_| {})
+        .expect("backup");
+    assert!(laptop()["last_backup"].is_string());
+
+    // As if both had happened long ago. The manifest still claims a recent time,
+    // as from a machine with a wrong clock.
+    let snapshots = server.data.path().join("repos/laptop/snapshots");
+    let made = std::fs::read_dir(&snapshots).expect("list").next().expect("one").expect("one");
+    std::fs::rename(made.path(), snapshots.join("20260101T000000Z-0123456789.json")).expect("mv");
+    let file = server.data.path().join("auth/credentials.json");
+    let mut credentials: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).expect("read")).expect("json");
+    let client = credentials["clients"][0].as_object_mut().expect("client");
+    client.insert("created_at".into(), "2025-12-31T00:00:00Z".into());
+    // From before 0.1.3.
+    client.remove("late_after_days").expect("was there");
+    std::fs::write(&file, credentials.to_string()).expect("write");
+    assert_eq!(laptop()["late"], true);
+    assert_eq!(laptop()["last_backup"], "2026-01-01T00:00:00Z");
+
+    assert_eq!(set(&token, "laptop", 0), 403, "a machine cannot silence it");
+    assert_eq!(set(TOKEN, "laptop", 5000), 400);
+    assert_eq!(set(TOKEN, "desktop", 3), 404);
+    assert_eq!(laptop()["late"], true);
+    assert_eq!(set(TOKEN, "laptop", 0), 204);
+    assert_eq!(laptop()["late"], false);
+    assert_eq!(set(TOKEN, "laptop", 8), 204);
+    assert_eq!(laptop()["late"], true);
+}

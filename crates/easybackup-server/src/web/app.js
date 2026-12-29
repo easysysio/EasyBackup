@@ -539,6 +539,7 @@ async function loadEverything() {
   renderClients();
   renderUsers();
   renderStats(stats);
+  renderLate();
   if (settings) renderCompression(settings.compression);
   renderRetention();
   renderRepos();
@@ -593,22 +594,92 @@ async function forgetSnapshot(snapshot) {
 
 // ---- clients --------------------------------------------------------------
 
+function describeDays(days) {
+  if (days === 0) return "never";
+  return days === 1 ? "1 day" : `${days} days`;
+}
+
+/** After how long without a backup a machine is late; administrators choose. */
+function lateAfterCell(client) {
+  const current = client.late_after_days;
+  if (!state.who.admin) return el("td", { text: describeDays(current) });
+  // A day more than a day, two days, a week, two weeks and a month, and what was
+  // set in another way.
+  const choices = [...new Set([2, 3, 8, 15, 32, current])].filter((days) => days > 0);
+  const select = el(
+    "select",
+    { "aria-label": `${client.name} is late after` },
+    [...choices.toSorted((a, b) => a - b), 0].map((days) =>
+      el("option", { value: String(days), text: describeDays(days) }),
+    ),
+  );
+  select.value = String(current);
+  select.addEventListener("change", async () => {
+    try {
+      await api(`/v1/clients/${encodeURIComponent(client.name)}/late-after`, {
+        method: "PUT",
+        body: JSON.stringify({ days: Number(select.value) }),
+      });
+      toast("Saved");
+    } catch (error) {
+      toast(error.message, true);
+    }
+    await loadEverything().catch((error) => toast(error.message, true));
+  });
+  return el("td", {}, [select]);
+}
+
+function describeLastBackup(client) {
+  if (!client.last_backup) return `no backup since it was added, ${formatTime(client.created_at)}`;
+  const days = Math.floor((Date.now() - new Date(client.last_backup)) / 86_400_000);
+  return `last backup ${describeDays(Math.max(days, 1))} ago, ${formatTime(client.last_backup)}`;
+}
+
+/** The first thing to see: machines that stopped backing up. */
+function renderLate() {
+  const checked = state.clients.filter((client) => client.late_after_days > 0);
+  const late = checked.filter((client) => client.late);
+  byId("late-card").hidden = checked.length === 0;
+  byId("late-card").classList.toggle("warning", late.length > 0);
+  byId("late-title").textContent = late.length > 0 ? "Late backups" : "Backups are on time";
+  byId("late-machines").replaceChildren(
+    late.length > 0
+      ? el(
+          "ul",
+          {},
+          late.map((client) =>
+            el("li", {}, [
+              el("strong", { text: client.name }),
+              `: ${describeLastBackup(client)}`,
+            ]),
+          ),
+        )
+      : el("p", {
+          class: "muted",
+          text: "No machine has gone without a backup for longer than set under Clients.",
+        }),
+  );
+}
+
 function renderClients() {
   const rows = state.clients.map((client) => {
-    const repo = state.repos.find((candidate) => candidate.name === client.repo);
     return el("tr", {}, [
       el("td", { text: client.name }),
       ownerCell(client.repo, client.owner),
       el("td", { text: client.repo }),
       el("td", { text: client.last_seen ? formatTime(client.last_seen) : "never" }),
-      el("td", { text: repo ? formatTime(repo.latest_snapshot) : "never" }),
+      el("td", {}, [
+        client.last_backup ? formatTime(client.last_backup) : "never",
+        client.late ? el("span", { class: "late", text: " (late)" }) : null,
+      ]),
+      lateAfterCell(client),
       el("td", {}, [
         el("button", { class: "link", text: "Revoke", onclick: () => revokeClient(client) }),
       ]),
     ]);
   });
   byId("clients-table").replaceChildren(
-    table(withOwner(["Name", "Repository", "Last seen", "Last backup", ""]), rows),
+    table(withOwner(["Name", "Repository", "Last seen", "Last backup", "Late after", ""]), rows),
   );
 }
 

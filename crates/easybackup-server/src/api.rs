@@ -18,7 +18,8 @@ use easybackup_core::protocol::{
     ChangePasswordRequest, ClientInfo, ErrorBody, GcReport, Identity, MAX_CHECKED_CHUNKS,
     MissingChunksRequest, MissingChunksResponse, NewClientRequest, NewClientResponse,
     NewUserRequest, RegisterRequest, RepoInfo, RetentionPreview, RetentionRules, ServerInfo,
-    ServerSettings, ServerStats, SetOwnerRequest, SetPasswordRequest, SignInRequest, UserInfo,
+    ServerSettings, ServerStats, SetLateAfterRequest, SetOwnerRequest, SetPasswordRequest,
+    SignInRequest, UserInfo,
 };
 
 use crate::auth::{Auth, Principal, Refusal, SESSION_COOKIE, SignInError};
@@ -57,6 +58,7 @@ pub fn router(state: AppState) -> Router {
     let clients = Router::new()
         .route("/v1/clients", get(list_clients).post(add_client))
         .route("/v1/clients/{name}", axum::routing::delete(remove_client))
+        .route("/v1/clients/{name}/late-after", put(set_late_after))
         .layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES));
 
     let users = Router::new()
@@ -464,7 +466,39 @@ async fn list_clients(
 ) -> Result<Json<Vec<ClientInfo>>, ApiError> {
     let mut clients = state.auth.clients()?;
     clients.retain(|client| person.may_use(&client.repo));
+    let clients = blocking(state, move |store| {
+        let now = jiff::Timestamp::now();
+        for client in &mut clients {
+            let last = store.last_backup(&client.repo)?;
+            client.late = is_late(client, last, now);
+            client.last_backup = last.map(|time| time.to_string());
+        }
+        Ok(clients)
+    })
+    .await?;
     Ok(Json(clients))
+}
+
+/// Whether a machine has gone without a backup for too long. A new one, or one
+/// that was registered again, has as long from then.
+fn is_late(client: &ClientInfo, last: Option<jiff::Timestamp>, now: jiff::Timestamp) -> bool {
+    let allowed = std::time::Duration::from_secs(u64::from(client.late_after_days) * 24 * 60 * 60);
+    let since = client.created_at.parse().ok().max(last);
+    !allowed.is_zero()
+        && since
+            .is_none_or(|since| now.duration_since(since) > allowed.try_into().unwrap_or_default())
+}
+
+async fn set_late_after(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Path(name): Path<String>,
+    Json(request): Json<SetLateAfterRequest>,
+) -> Result<StatusCode, ApiError> {
+    let (auth, client, days) = (state.auth.clone(), name.clone(), request.days);
+    off_thread(move || auth.credentials.set_late_after(&client, days)).await??;
+    tracing::info!(client = %name, days, "days until a client is late set by {admin}");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn add_client(
@@ -517,6 +551,9 @@ async fn create_client(
         repo: client.repo,
         created_at: client.created_at,
         last_seen: None,
+        last_backup: None,
+        late_after_days: client.late_after_days,
+        late: false,
     };
     let fingerprint = state.fingerprint.clone();
     let response = NewClientResponse { client, token, fingerprint };
@@ -947,5 +984,37 @@ mod tests {
     fn a_name_with_nothing_usable_still_downloads() {
         let header = content_disposition("😀");
         assert!(header.contains("filename=\"download\""), "{header}");
+    }
+
+    #[test]
+    fn machines_are_late_after_the_days_that_were_chosen() {
+        let time = |text: &str| text.parse::<jiff::Timestamp>().unwrap();
+        let client = |late_after_days, created_at: &str| ClientInfo {
+            name: "laptop".into(),
+            repo: "laptop".into(),
+            owner: None,
+            created_at: created_at.into(),
+            last_seen: None,
+            last_backup: None,
+            late_after_days,
+            late: false,
+        };
+        let now = time("2026-12-29T12:00:00Z");
+        let old = client(2, "2026-01-01T00:00:00Z");
+        assert!(!is_late(&old, Some(time("2026-12-27T12:00:00Z")), now));
+        assert!(is_late(&old, Some(time("2026-12-27T11:59:59Z")), now));
+        assert!(is_late(&old, None, now), "never backed up");
+        assert!(!is_late(&old, Some(time("2027-01-01T00:00:00Z")), now), "the clock was set back");
+
+        let weekly = client(8, "2026-01-01T00:00:00Z");
+        assert!(!is_late(&weekly, Some(time("2026-12-22T12:00:00Z")), now));
+        let by_hand = client(0, "2026-01-01T00:00:00Z");
+        assert!(!is_late(&by_hand, None, now));
+
+        // New ones, and those registered again after a long time.
+        let new = client(2, "2026-12-28T12:00:00Z");
+        assert!(!is_late(&new, None, now));
+        assert!(!is_late(&new, Some(time("2026-03-01T00:00:00Z")), now));
+        assert!(is_late(&client(2, "not a time"), None, now), "rather once too often");
     }
 }

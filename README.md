@@ -341,6 +341,17 @@ the way it does in `.gitignore`.
 collection spares any chunk a backup used in the last day, so it is safe to run
 while another machine is mid-backup.
 
+## Late backups
+
+**Overview** starts with the machines that stopped backing up, and since when.
+Administrators see all of them, everybody else their own. A machine is late after
+two days without a backup; administrators can choose another number for each under
+**Clients → Late after**. Make it longer than the time between its backups, such as
+8 days for a weekly one, or *never* for a machine you only back up by hand.
+
+The server goes by when it received a backup, so a wrong clock on a machine hides
+nothing. One that was just registered has the same time for its first backup.
+
 ## Old backups
 
 Every backup is kept until an administrator decides otherwise, on the web page:
@@ -428,7 +439,7 @@ or twelve in all. With the generated certificate
 the browser warns that it does not know the server; compare the SHA-256
 fingerprint in its certificate details before continuing.
 
-The page has these tabs: **Overview** (storage totals, old backups and garbage collection),
+The page has these tabs: **Overview** (late machines, storage totals, old backups, compression and garbage collection),
 **Repositories** (what is kept of each), **Snapshots** (browse a snapshot's contents, filter it,
 download individual files, forget a snapshot), **Clients** (add and revoke
 machines, and see when each was last heard from), and **Users** (add and remove
@@ -477,6 +488,7 @@ Everything the server owns lives under one directory:
 
 ```
 <data>/objects/<first two hex digits>/<hash>   chunk contents, BLAKE3-addressed
+<data>/packed/<first two hex digits>/<hash>    the same, compressed with zstd
 <data>/repos/<repo>/snapshots/<id>.json        full manifests
 <data>/repos/<repo>/index/<id>.json            summaries, for fast listings
 <data>/retention.json                          how many backups to keep
@@ -516,7 +528,7 @@ for the endpoints, the manifest schema and what a third-party client has to do.
   what makes deduplication work across machines. It also means a client that
   knows a chunk's hash can tell whether it is stored, and fetch it. Knowing the
   hash takes having had the contents, or a snapshot that lists it.
-- **At rest.** Chunks are stored as-is. There is no client-side encryption yet,
+- **At rest.** Chunks are compressed, not encrypted. There is no client-side encryption yet,
   so anyone who can read the data directory can read the backups. Use an
   encrypted filesystem underneath if that matters.
 - **Restores.** Manifest paths are validated before anything is written, so a
@@ -591,10 +603,10 @@ anything you cannot afford to lose.
 **Running backups**
 
 - **Nothing is managed centrally.** Schedules are set on each client. The server
-  does not know what a client is supposed to back up, and does not tell anyone
-  when one goes quiet.
-- **No notifications.** A failing job shows up in `job list`, the window
-  and the agent's log, but nobody gets an email.
+  does not know what a client is supposed to back up: a machine is on time as
+  long as any backup arrives from it, even if one of several folders fails.
+- **No email.** Late machines are on the web page, and a failing job shows up in
+  `job list`, the window and the agent's log, for whoever looks.
 - **No local index.** Every run re-reads and re-hashes every file, so a backup
   of a large tree is I/O-bound even when nothing changed. Unchanged data is not
   uploaded — but it is read.

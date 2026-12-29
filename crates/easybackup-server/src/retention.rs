@@ -127,7 +127,7 @@ fn last_of_each(days: &[Date], count: u32, period: impl Fn(Date) -> (i16, i16)) 
 }
 
 /// When the server stored a snapshot, from the id it gave it.
-fn time_of(id: &str) -> Option<Timestamp> {
+pub(crate) fn time_of(id: &str) -> Option<Timestamp> {
     let (stamp, _) = id.split_once('-')?;
     let time = DateTime::strptime("%Y%m%dT%H%M%SZ", stamp).ok()?;
     Some(time.to_zoned(TimeZone::UTC).ok()?.timestamp())

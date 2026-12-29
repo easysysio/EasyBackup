@@ -129,6 +129,21 @@ pub struct ClientInfo {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<String>,
+    /// When its repository last got a snapshot, by the server's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_backup: Option<String>,
+    /// How many days may pass without one; any number if zero.
+    #[serde(default)]
+    pub late_after_days: u32,
+    /// Whether more have passed.
+    #[serde(default)]
+    pub late: bool,
+}
+
+/// Says after how many days without a backup a machine is late; never, if zero.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetLateAfterRequest {
+    pub days: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
