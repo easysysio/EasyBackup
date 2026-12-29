@@ -46,10 +46,6 @@ Name: "{autoprograms}\EasyBackup"; Filename: "{app}\easybackup.exe"; IconFilenam
 [Run]
 Filename: "{app}\easybackup.exe"; Description: "Open EasyBackup"; Flags: postinstall nowait skipifsilent runasoriginaluser
 
-[UninstallRun]
-; Settings in C:\ProgramData\EasyBackup are kept.
-Filename: "{app}\easybackup.exe"; Parameters: "--system agent uninstall"; Flags: runhidden; RunOnceId: "Agent"
-
 [Code]
 const
   EnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
@@ -63,11 +59,42 @@ begin
     '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
-{ Windows does not let go of a program that is running. }
+{ Whether Windows would refuse to replace or delete the program. }
+function InUse(Path: String): Boolean;
+var
+  Stream: TFileStream;
+begin
+  Result := False;
+  if not FileExists(Path) then
+    exit;
+  try
+    { fmOpenReadWrite or fmShareExclusive }
+    Stream := TFileStream.Create(Path, $0012);
+    Stream.Free;
+  except
+    Result := True;
+  end;
+end;
+
+{ An agent that was told to stop takes a moment to be gone, and Windows does
+  not let go of its program until then. Gives up after 15 seconds, as somebody
+  may have the window open. }
+procedure WaitForAgent;
+var
+  Tries: Integer;
+begin
+  Tries := 0;
+  while (Tries < 60) and InUse(ExpandConstant('{app}\easybackup.exe')) do
+  begin
+    Sleep(250);
+    Tries := Tries + 1;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   if Schtasks('/End') then
-    Sleep(2000);
+    WaitForAgent;
   Result := '';
 end;
 
@@ -115,7 +142,17 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
 begin
+  { Before any file is deleted, which is tried only once.
+    Settings in C:\ProgramData\EasyBackup are kept. }
+  if CurUninstallStep = usUninstall then
+  begin
+    Exec(ExpandConstant('{app}\easybackup.exe'), '--system agent uninstall', '', SW_HIDE,
+      ewWaitUntilTerminated, Code);
+    WaitForAgent;
+  end;
   if CurUninstallStep = usPostUninstall then
     RemoveFromPath;
 end;

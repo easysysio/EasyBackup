@@ -49,6 +49,7 @@ Includes everything meant for 0.1.1, which was never released.
 - Cleanup could delete the data of a snapshot whose index entry was lost; such a snapshot was also missing from the lists.
 - A full disk on the server is reported as such, instead of as an internal error.
 - Installing the client no longer prints `Unit easybackup-agent.service not found`.
+- Uninstalling on Windows could leave the program behind while its service was still stopping.
 
 ## [0.1.0] — 2026-12-27
 

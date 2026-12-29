@@ -259,9 +259,12 @@ jobs:
           Start-Sleep 3
           $status = & "$env:ProgramFiles\EasyBackup\easybackup.exe" agent status | Out-String
           if ($status -notmatch "running +yes") { throw $status }
-          Start-Process "$env:ProgramFiles\EasyBackup\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
+          Start-Process "$env:ProgramFiles\EasyBackup\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES /LOG=$PWD\uninstall.log" -Wait
           Start-Sleep 3
-          if (Test-Path "$env:ProgramFiles\EasyBackup\easybackup.exe") { throw "still there" }
+          if (Test-Path "$env:ProgramFiles\EasyBackup\easybackup.exe") {
+            Get-Content uninstall.log
+            throw "still there"
+          }
           schtasks /Query /TN "EasyBackup Agent" 2>$null
           if ($LASTEXITCODE -eq 0) { throw "the agent is still installed" }
           exit 0
