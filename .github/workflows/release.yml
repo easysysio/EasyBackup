@@ -11,8 +11,8 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
-  # Clippy and the audit, before anything is built. The tests are not repeated
-  # here, so only tag a commit whose CI has passed.
+  # Clippy and the audit, before anything is built. The tests for Linux and
+  # Windows are not repeated here, so only tag a commit whose CI has passed.
   checks:
     uses: ./.github/workflows/checks.yml
 
@@ -184,21 +184,28 @@ jobs:
             test ! -e /usr/bin/easybackup
             test ! -e /usr/bin/easybackup-server'
 
-  # Everything for the Mac in one job, as GitHub is often short of Macs.
+  # Everything for the Mac in one job, the tests included, as GitHub is often
+  # short of Macs. Mostly of those with Apple silicon, so this is an Intel one; it
+  # builds for both. GitHub retires it in 2027.
   macos:
     name: Mac programs and installer
     needs: [version, checks]
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked --workspace --all-targets
       - name: Build
         run: |
           cargo build --release --locked -p easybackup-server -p easybackup \
             --target aarch64-apple-darwin --target x86_64-apple-darwin
+          # Apple silicon runs nothing unsigned. The linker signs, on Intel too.
+          for binary in easybackup-server easybackup; do
+            codesign --verify --verbose "target/aarch64-apple-darwin/release/$binary"
+          done
       - name: Package
         run: |
           mkdir -p dist
@@ -212,7 +219,7 @@ jobs:
       - name: Install and use
         run: |
           mkdir -p target/debug
-          cp target/aarch64-apple-darwin/release/easybackup-server target/debug/
+          cp target/x86_64-apple-darwin/release/easybackup-server target/debug/
           sudo installer -pkg dist/*.pkg -target /
           test "$(stat -f %Su /Applications/EasyBackup.app/Contents/MacOS/easybackup)" = root
           KEEP_AGENT=1 CLIENT=/usr/local/bin/easybackup .github/scripts/agent-smoke-test.sh

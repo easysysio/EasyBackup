@@ -1,5 +1,4 @@
-# cargo clippy and cargo audit, on Linux only: ci.yml runs clippy on the others,
-# where the tests need a machine anyway.
+# cargo clippy and cargo audit, for Linux only: ci.yml runs clippy for the others.
 #
 # Runs on every push to main, on pull requests and weekly, and is called by
 # release.yml, so nothing is built for a release unless both pass. Clippy fails

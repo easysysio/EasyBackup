@@ -10,7 +10,7 @@ on:
 # Every action, in all workflows, is pinned to a commit, with its release beside
 # it: a tag can be moved to other code, a commit cannot.
 
-# A newer push replaces the run of an older one, which would only wait for a Mac.
+# A newer push replaces the run of an older one.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -20,15 +20,16 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  # One job for each system, as GitHub is often short of Macs: a job that gets
-  # none within 15 minutes fails, and so does the run.
+  # Not on a Mac: GitHub is often short of them, and a job that gets none within
+  # 15 minutes fails. The job below checks the Mac's code, and release.yml runs
+  # the tests on a Mac before it builds anything for it.
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -40,7 +41,7 @@ jobs:
       - run: cargo test --locked --workspace --doc
 
       # Each system has code of its own. checks.yml covers Linux.
-      - if: runner.os != 'Linux' && !cancelled()
+      - if: runner.os == 'Windows' && !cancelled()
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       # Installs the agent as a real service, which the tests cannot cover.
@@ -50,6 +51,36 @@ jobs:
         run: |
           cargo build --locked -p easybackup-server -p easybackup
           .github/scripts/agent-smoke-test.sh
+
+  # Compiles and checks the code for the Mac, without one. Zig brings the C
+  # headers that some dependencies need. It has none of Apple's frameworks, so
+  # it cannot link the window: that, and running anything, takes a Mac.
+  mac:
+    name: cargo clippy for the Mac
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-zigbuild@0.23.4
+      # The Zig project's own package, which cargo-zigbuild finds by itself.
+      - name: Install Zig
+        env:
+          PIP_BREAK_SYSTEM_PACKAGES: "1"
+        run: |
+          echo "ziglang==0.16.0 --hash=sha256:9fcda73f62b851dd72a54b710ad40a209896db14cfb13649e62191243556342b" > "$RUNNER_TEMP/zig.txt"
+          python3 -m pip install --require-hashes --only-binary :all: -r "$RUNNER_TEMP/zig.txt"
+      - name: Clippy
+        run: |
+          # Empty, or dependencies would look for Apple's SDK.
+          mkdir "$RUNNER_TEMP/sdk"
+          SDKROOT="$RUNNER_TEMP/sdk" cargo-zigbuild clippy --locked --workspace --all-targets \
+            --target x86_64-apple-darwin -- -D warnings
 
   format:
     runs-on: ubuntu-latest

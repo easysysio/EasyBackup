@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A push no longer waits for one of GitHub's Macs: the code for the Mac is checked on Linux, and the tests run on a Mac when a release is built.
+- The Mac programs are built on an Intel Mac, for both kinds of processor, as GitHub is often short of the others.
+
 ## [0.1.4] — 2026-12-29
 
 ### Added
