@@ -387,6 +387,37 @@ first says how many backups it would delete.
   so choose rules that reach back further than a problem may go unnoticed.
 - **Days end at midnight where the server is.**
 
+## Automatic check
+
+Once a month, the server reads all stored data, to find out what its disk has
+damaged while a machine may still have the same files. It rests nine times as long
+as it reads, so backups hardly notice, and goes on where it was after a restart.
+**Overview** shows when the last check finished, and names the backups that cannot
+be restored in full.
+
+Damaged data is set aside, and the next backup stores it again if the file is
+unchanged. A backup whose list of files is damaged cannot be repaired. Forget it on
+the web page: until then, the server deletes no unused data, as it cannot tell what
+that backup needs.
+
+## Email alerts
+
+Under **Overview → Email alerts**, an administrator enters a mail server and who to
+write to. An email comes when:
+
+- a machine is late;
+- a job failed three times in a day, with no backup of that machine since;
+- a stored backup is damaged, or the check cannot go on;
+- less than a tenth of the server's disk is free, or less than 100 GiB of a big one.
+
+Each problem makes one email, and another one a week later if it is still there.
+Late machines are only reported once the server has been running for 90 minutes, so
+that they can catch up after it was off. If the server itself is off, nobody writes.
+
+The password for the mail server is stored in the data directory, readable by the
+server's account only, and never shown again. It is not sent without encryption,
+except to a mail server on the same machine.
+
 ## Compression
 
 The server compresses new data before storing it. Administrators choose how hard
@@ -453,7 +484,7 @@ or twelve in all. With the generated certificate
 the browser warns that it does not know the server; compare the SHA-256
 fingerprint in its certificate details before continuing.
 
-The page has these tabs: **Overview** (late machines, storage totals, graphs, old backups, compression and garbage collection),
+The page has these tabs: **Overview** (late machines, damaged backups, storage totals, graphs, email alerts, old backups, compression and garbage collection),
 **Repositories** (what is kept of each), **Snapshots** (browse a snapshot's contents, filter it,
 download individual files, forget a snapshot), **Clients** (add and revoke
 machines, and see when each was last heard from), and **Users** (add and remove
@@ -508,11 +539,14 @@ Everything the server owns lives under one directory:
 <data>/retention.json                          how many backups to keep
 <data>/settings.json                           how to compress
 <data>/history/<date>.json                     what happened that day, for the graphs
+<data>/check.json                              how far the check of all data is
+<data>/alerts.json                             which problems an email was sent about
 <data>/tmp/                                    new data on its way to the disk
 <data>/server.lock                             keeps a second server out
 <data>/damaged/                                chunks found damaged, set aside
 <data>/tls/                                    generated certificate and private key
 <data>/auth/credentials.json                   users and clients, as hashes
+<data>/auth/mail.json                          the mail server, with its password
 ```
 
 One server at a time can use it. Backing up the server itself means copying that
@@ -583,10 +617,9 @@ anything you cannot afford to lose.
 - **Compression saves space on the server, not on the network.** The server does
   it, so data travels as it is. What was stored before 0.1.3, or with another
   setting, stays the way it is.
-- **No automatic check of old backups.** `easybackup verify` has the server read
-  everything a snapshot needs and names what is missing or damaged, but only when
-  you run it. Damaged data is set aside, and the next backup stores it again if
-  the file is still unchanged on its machine; if not, that version is lost.
+- **Damage is found, not always repaired.** The server checks everything once a
+  month, and the next backup stores damaged data again if the file is still
+  unchanged on its machine; if not, that version is lost.
 - **No off-site copy, no replication.** Copying the data directory somewhere
   else is your job (it is safe to copy: chunk files are immutable).
 
@@ -624,8 +657,8 @@ anything you cannot afford to lose.
 - **Nothing is managed centrally.** Schedules are set on each client. The server
   does not know what a client is supposed to back up: a machine is on time as
   long as any backup arrives from it, even if one of several folders fails.
-- **No email.** Late machines and failed jobs are on the web page, and a failing
-  job also shows up in `job list`, the window and the agent's log, for whoever looks.
+- **Only administrators get email.** Other people see their late machines and failed
+  jobs on the web page, and in `job list`, the window and the agent's log.
 - **No local index.** Every run re-reads and re-hashes every file, so a backup
   of a large tree is I/O-bound even when nothing changed. Unchanged data is not
   uploaded — but it is read.

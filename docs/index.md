@@ -124,8 +124,8 @@ Get started
 </div>
 <div class="es-card eb-feature">
 <div class="es-icon es-icon--sm"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l10 18H2L12 3z"></path><path d="M12 10v5M12 18h.01"></path></svg></div>
-<h3 class="eb-feature-title">Late backups</h3>
-<p class="eb-feature-text">The web page warns about a machine that has not backed up for two days, or as many as you choose for it.</p>
+<h3 class="eb-feature-title">Tells you first</h3>
+<p class="eb-feature-text">An email or the web page tells you when a machine stops backing up, a job keeps failing, a stored backup is damaged or the disk fills up.</p>
 </div>
 <div class="es-card eb-feature">
 <div class="es-icon es-icon--sm"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg></div>

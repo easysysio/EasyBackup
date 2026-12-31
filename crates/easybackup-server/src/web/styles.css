@@ -540,6 +540,20 @@ label.inline {
   border-left: 4px solid var(--danger);
 }
 
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+#mail-form p {
+  margin: 0;
+}
+
+#mail-port {
+  width: 6rem;
+}
+
 /* Feedback --------------------------------------------------------------- */
 
 .toast {
@@ -569,7 +583,8 @@ dialog {
   padding: 1.25rem;
 }
 
-#password-form {
+#password-form,
+#mail-form {
   display: grid;
   gap: 0.9rem;
 }

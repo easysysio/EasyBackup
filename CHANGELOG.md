@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - On a Mac, EasyBackup notices when macOS blocks it from folders such as Downloads, takes you to the setting that allows it, and restarts scheduled backups once it is allowed.
 - The last page of the Mac installer explains Full Disk Access.
+- The server reads all stored data once a month, slowly, to find what its disk has damaged while a machine may still have the same data. **Overview** shows when it last finished.
+- **Overview** names the backups that cannot be restored in full, with the files.
+- The list of files of each new backup has a checksum, so a damaged name, folder or date is noticed too.
+- Email alerts when a machine stops backing up, a job keeps failing, a stored backup is damaged, or the disk is almost full. Set them up under **Overview → Email alerts**.
+- **Overview** shows the free space on the server's disk, and warns when it runs low.
 
 ### Changed
 

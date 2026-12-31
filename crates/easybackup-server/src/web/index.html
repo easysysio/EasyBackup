@@ -82,6 +82,19 @@
 
       <section id="tab-overview" class="panel" role="tabpanel">
         <div id="stats" class="stat-grid"></div>
+        <div class="card warning" id="disk-card" hidden>
+          <h2>The disk is almost full</h2>
+          <p id="disk-text"></p>
+        </div>
+        <div class="card warning" id="damage-card" hidden>
+          <h2>Damaged backups</h2>
+          <p>
+            Some stored data has been damaged on the server's disk, so these backups cannot be
+            restored in full. If a machine still has the same files, its next backup stores
+            their damaged data again.
+          </p>
+          <div id="damage-list"></div>
+        </div>
         <div class="card" id="late-card" hidden>
           <h2 id="late-title"></h2>
           <div id="late-machines"></div>
@@ -100,6 +113,29 @@
           </div>
           <div id="history-tiles" class="stat-grid"></div>
           <div id="history-charts"></div>
+        </div>
+        <div class="card" id="check-card">
+          <h2>Automatic check</h2>
+          <p id="check-status"></p>
+          <p id="check-problem" class="error" hidden></p>
+          <p class="muted">
+            Once a month, the server reads all stored data to make sure that the disk has not
+            damaged it. It does so slowly, to leave the disk to backups.
+          </p>
+        </div>
+        <div class="card" data-needs="accounts">
+          <h2>Email alerts</h2>
+          <p id="mail-status"></p>
+          <p id="mail-problem" class="error" hidden></p>
+          <p class="muted">
+            You get an email when a machine stops backing up, a job keeps failing, a stored
+            backup is damaged, or the disk is almost full.
+          </p>
+          <div class="buttons">
+            <button id="mail-change" type="button"></button>
+            <button id="mail-test" type="button">Send a test</button>
+            <button id="mail-remove" type="button">Turn off</button>
+          </div>
         </div>
         <div class="card" data-needs="admin">
           <h2>Old backups</h2>
@@ -294,6 +330,55 @@
         <p id="retention-error" class="error" hidden></p>
         <menu>
           <button id="retention-cancel" type="button" class="ghost">Cancel</button>
+          <button type="submit" class="primary">Save</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="mail-dialog">
+      <form id="mail-form">
+        <h2>Email alerts</h2>
+        <label class="field">
+          Send alerts to
+          <input id="mail-to" type="text" inputmode="email" autocomplete="off" placeholder="you@example.com" required />
+        </label>
+        <p class="muted">Separate several addresses with commas.</p>
+        <label class="field">
+          Sent from
+          <input id="mail-from" type="email" autocomplete="off" placeholder="backup@example.com" required />
+        </label>
+        <div class="form-row">
+          <label class="field">
+            Mail server
+            <input id="mail-host" type="text" autocomplete="off" autocapitalize="none" placeholder="smtp.example.com" required />
+          </label>
+          <label class="field">
+            Port
+            <input id="mail-port" type="number" min="1" max="65535" required />
+          </label>
+        </div>
+        <label class="field">
+          Encryption
+          <select id="mail-security">
+            <option value="starttls">STARTTLS, mostly port 587</option>
+            <option value="tls">TLS, mostly port 465</option>
+            <option value="none">None, for a mail server on your own network</option>
+          </select>
+        </label>
+        <label class="field">
+          User name
+          <input id="mail-username" type="text" autocomplete="off" autocapitalize="none" placeholder="none" />
+        </label>
+        <label class="field">
+          Password
+          <input id="mail-password" type="password" autocomplete="new-password" />
+        </label>
+        <p class="muted">
+          Many providers want an app password here, and not the one you sign in with.
+        </p>
+        <p id="mail-error" class="error" hidden></p>
+        <menu>
+          <button id="mail-cancel" type="button" class="ghost">Cancel</button>
           <button type="submit" class="primary">Save</button>
         </menu>
       </form>

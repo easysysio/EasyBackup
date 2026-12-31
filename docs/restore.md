@@ -82,4 +82,6 @@ The server reads everything the snapshot needs and names what is missing or
 damaged. The next backup stores damaged data again, if the file has not changed on
 the machine since.
 
+The server also checks everything by itself, [once a month](web.md#automatic-check).
+
 The best check is still a restore. Try one now and then, before you need it.

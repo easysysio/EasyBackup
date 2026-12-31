@@ -31,13 +31,15 @@ use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
+use crate::check::{Check, Progress};
 use crate::history::{History, Size, today};
 use easybackup_core::manifest::{Snapshot, SnapshotSummary, validate_hash, validate_repo_name};
 use easybackup_core::protocol::{
-    Compression, GcReport, RepoInfo, RetentionRules, ServerSettings, ServerStats,
+    Compression, DamagedSnapshot, DiskSpace, GcReport, RepoInfo, RetentionRules, ServerSettings,
+    ServerStats,
 };
 use easybackup_core::util::new_snapshot_id;
 
@@ -77,6 +79,10 @@ const GC_BATCH: usize = 1000;
 /// never got the answer.
 const RESENT_WITHIN: jiff::SignedDuration = jiff::SignedDuration::from_hours(12);
 
+/// The disk is low with less than a tenth of it free, but a big one only with
+/// less than this.
+const LOW_SPACE: u64 = 100 * 1024 * 1024 * 1024;
+
 /// How many files to wait for at once. Journals write them out together.
 const SYNC_THREADS: usize = 16;
 
@@ -102,6 +108,12 @@ pub enum StoreError {
          is unchanged, the next backup stores it again"
     )]
     Damaged(String),
+
+    #[error(
+        "the list of files in snapshot {id} is damaged on the server's disk, so it cannot be \
+         restored; an administrator can only forget it"
+    )]
+    DamagedList { id: String, reason: String },
 
     #[error("{context}: {source}")]
     Io {
@@ -145,6 +157,9 @@ pub struct Store {
     changed: AtomicBool,
     /// The day of the last measurement.
     measured: Mutex<Option<jiff::civil::Date>>,
+    /// What it found that cannot be restored; `None` before the first.
+    damaged: Mutex<Option<Arc<Vec<DamagedSnapshot>>>>,
+    check: Check,
 }
 
 /// Chunks that are in `tmp/`, by hash.
@@ -225,6 +240,7 @@ impl Store {
         }
         let store = Self {
             history: History::new(&root),
+            check: Check::new(read_check(&root)),
             root,
             gc_lock: RwLock::new(()),
             temp_counter: AtomicU64::new(0),
@@ -236,6 +252,7 @@ impl Store {
             settings: Mutex::default(),
             changed: AtomicBool::default(),
             measured: Mutex::default(),
+            damaged: Mutex::default(),
         };
         *lock(&store.settings) = store.read_settings();
         store.recover_staged()?;
@@ -331,8 +348,15 @@ impl Store {
         self.changed.load(Ordering::Relaxed) || *lock(&self.measured) != Some(today())
     }
 
+    /// The snapshots that cannot be restored in full, newest first. `None` until
+    /// that is known.
+    pub fn damaged_snapshots(&self) -> Option<Arc<Vec<DamagedSnapshot>>> {
+        lock(&self.damaged).clone()
+    }
+
     /// Notes how much space each repository takes, and would take without
-    /// deduplication and compression. Reads every manifest.
+    /// deduplication and compression, and which snapshots miss something. Reads
+    /// every manifest.
     pub fn measure(&self) -> Result<()> {
         self.changed.store(false, Ordering::Relaxed);
         // For each chunk its size, and the last repository that it counted in.
@@ -346,6 +370,9 @@ impl Store {
         })?;
 
         let mut sizes = BTreeMap::new();
+        let mut damaged = Vec::new();
+        // Whether chunks that are not among those are there by now.
+        let mut arrived: HashMap<String, bool> = HashMap::new();
         for (number, repo) in (1..).zip(self.repo_names()?) {
             let mut size = Size::default();
             for id in self.snapshot_ids(&self.repo_dir(&repo)?)? {
@@ -353,28 +380,103 @@ impl Store {
                     Ok(snapshot) => snapshot,
                     // Deleted since it was listed.
                     Err(StoreError::NotFound(_)) => continue,
+                    Err(StoreError::DamagedList { id, reason }) => {
+                        tracing::error!(repo, snapshot = id, reason, "a list of files is damaged");
+                        damaged.push(damaged_snapshot(&repo, id, None, None));
+                        continue;
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "measuring without one snapshot");
                         continue;
                     }
                 };
+                let (mut files, mut example) = (0, None);
                 for entry in &snapshot.entries {
                     size.backup_bytes = size.backup_bytes.saturating_add(entry.size);
-                }
-                for hash in snapshot.chunk_hashes().filter_map(to_bytes) {
-                    if let Some((bytes, counted)) = chunks.get_mut(&hash)
-                        && *counted != number
-                    {
-                        *counted = number;
-                        size.used_bytes += *bytes;
+                    let mut whole = true;
+                    for hash in &entry.chunks {
+                        match to_bytes(hash).and_then(|bytes| chunks.get_mut(&bytes)) {
+                            Some((_, counted)) if *counted == number => {}
+                            Some((bytes, counted)) => {
+                                *counted = number;
+                                size.used_bytes += *bytes;
+                            }
+                            None => {
+                                whole &= *arrived
+                                    .entry(hash.clone())
+                                    .or_insert_with(|| self.has_chunk(hash));
+                            }
+                        }
                     }
+                    if !whole {
+                        files += 1;
+                        example.get_or_insert(&entry.path);
+                    }
+                }
+                // One that was deleted meanwhile may miss anything.
+                if files > 0 && self.snapshot_path(&repo, &id)?.exists() {
+                    let example = example.cloned();
+                    damaged.push(damaged_snapshot(&repo, id, Some(files), example));
                 }
             }
             sizes.insert(repo, size);
         }
+        damaged.sort_by(|a, b| b.id.cmp(&a.id));
+        *lock(&self.damaged) = Some(Arc::new(damaged));
         self.history.note_sizes(used_bytes, &sizes);
         *lock(&self.measured) = Some(today());
         Ok(())
+    }
+
+    // ---- check and disk ---------------------------------------------------
+
+    pub fn check(&self) -> &Check {
+        &self.check
+    }
+
+    pub(crate) fn write_check(&self, progress: &Progress) -> Result<()> {
+        let json = serde_json::to_vec(progress).unwrap_or_default();
+        let path = check_path(&self.root);
+        let temp = path.with_extension("part");
+        // Not worth waiting for the disk: after a power cut, the check starts over.
+        std::fs::write(&temp, json)
+            .and_then(|()| std::fs::rename(&temp, &path))
+            .map_err(io(format!("could not write {}", path.display())))
+    }
+
+    /// The hashes of the chunks in the directories of that name.
+    pub(crate) fn shard_chunks(&self, shard: &str) -> Result<BTreeSet<String>> {
+        let mut hashes = BTreeSet::new();
+        for dir in CHUNK_DIRS.map(|dir| self.root.join(dir).join(shard)) {
+            let failed = || io(format!("could not list {}", dir.display()));
+            let entries = match std::fs::read_dir(&dir) {
+                // One comes with its first chunk. If all are gone, the disk is.
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    let parent = dir.parent().unwrap_or(&self.root);
+                    std::fs::read_dir(parent)
+                        .map_err(io(format!("could not list {}", parent.display())))?;
+                    continue;
+                }
+                entries => entries.map_err(failed())?,
+            };
+            for entry in entries {
+                let name = entry.map_err(failed())?.file_name();
+                hashes
+                    .extend(name.to_str().filter(|n| validate_hash(n).is_ok()).map(str::to_string));
+            }
+        }
+        Ok(hashes)
+    }
+
+    /// `None` if the system does not tell.
+    pub fn disk_space(&self) -> Option<DiskSpace> {
+        let free_bytes = fs4::available_space(&self.root).ok()?;
+        let total_bytes = fs4::total_space(&self.root).ok()?;
+        (total_bytes > 0).then(|| DiskSpace {
+            free_bytes,
+            total_bytes,
+            low: is_low(free_bytes, total_bytes),
+        })
     }
 
     // ---- chunks -----------------------------------------------------------
@@ -590,6 +692,7 @@ impl Store {
             };
             std::fs::rename(&path, &aside)
                 .map_err(io(format!("could not set {} aside", path.display())))?;
+            self.changed.store(true, Ordering::Relaxed);
             tracing::error!(path = %aside.display(), "a chunk was damaged on disk, and set aside");
         }
     }
@@ -661,10 +764,10 @@ impl Store {
         // show a snapshot that cannot be restored.
         self.write_atomically(
             &dir.join("snapshots").join(format!("{}.json", snapshot.id)),
-            &serde_json::to_vec(&snapshot).map_err(|source| StoreError::Corrupt {
+            &seal(serde_json::to_vec(&snapshot).map_err(|source| StoreError::Corrupt {
                 path: "the manifest being stored".into(),
                 source,
-            })?,
+            })?),
         )?;
         self.write_atomically(
             &dir.join("index").join(format!("{}.json", summary.id)),
@@ -723,6 +826,12 @@ impl Store {
             }
         }
         let _ = std::fs::remove_file(dir.join("index").join(format!("{id}.json")));
+        // It is no longer a problem, and measuring again may take a while.
+        if let Some(damaged) = &mut *lock(&self.damaged)
+            && damaged.iter().any(|s| s.repo == repo && s.id == id)
+        {
+            Arc::make_mut(damaged).retain(|s| s.repo != repo || s.id != id);
+        }
         self.changed.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -1083,15 +1192,68 @@ struct References {
 }
 
 fn read_manifest(path: &Path) -> Result<Snapshot> {
+    let id = || path.file_stem().unwrap_or_default().display().to_string();
+    let damaged = |reason: String| StoreError::DamagedList { id: id(), reason };
     let bytes = std::fs::read(path).map_err(|source| match source.kind() {
-        ErrorKind::NotFound => {
-            let id = path.file_stem().unwrap_or_default().display();
-            StoreError::NotFound(format!("snapshot {id}"))
-        }
+        ErrorKind::NotFound => StoreError::NotFound(format!("snapshot {}", id())),
+        _ if is_media_error(&source) => damaged(source.to_string()),
         _ => io(format!("could not read {}", path.display()))(source),
     })?;
-    serde_json::from_slice(&bytes)
-        .map_err(|source| StoreError::Corrupt { path: path.display().to_string(), source })
+    if !is_unchanged(&bytes) {
+        return Err(damaged("it is not what was stored".into()));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| damaged(error.to_string()))
+}
+
+/// How the last field of a manifest begins: the hash of all that is before it.
+const CHECKSUM: &[u8] = b",\"checksum\":\"";
+/// How long that field is, with the end of the manifest.
+const CHECKSUM_LEN: usize = CHECKSUM.len() + 64 + 2;
+
+/// Adds a checksum to a manifest, by which damage shows that leaves it readable,
+/// such as another letter in a name. Versions before 0.1.6 ignore it.
+fn seal(mut manifest: Vec<u8>) -> Vec<u8> {
+    debug_assert_eq!(manifest.last(), Some(&b'}'));
+    manifest.pop();
+    let hash = blake3::hash(&manifest).to_hex();
+    manifest.extend_from_slice(CHECKSUM);
+    manifest.extend_from_slice(hash.as_bytes());
+    manifest.extend_from_slice(b"\"}");
+    manifest
+}
+
+/// Whether a manifest still matches its checksum. Those from before 0.1.6 have
+/// none. No other field can look like one: quotes in a text are escaped.
+fn is_unchanged(manifest: &[u8]) -> bool {
+    let start = manifest.len().saturating_sub(CHECKSUM_LEN);
+    let (contents, end) = manifest.split_at(start);
+    end.strip_prefix(CHECKSUM).is_none_or(|hash| {
+        hash.strip_suffix(b"\"}") == Some(blake3::hash(contents).to_hex().as_bytes())
+    })
+}
+
+fn damaged_snapshot(
+    repo: &str,
+    id: String,
+    files: Option<u64>,
+    example: Option<String>,
+) -> DamagedSnapshot {
+    let created_at = crate::retention::time_of(&id).map(|time| time.to_string());
+    DamagedSnapshot { repo: repo.to_string(), id, created_at, files, example }
+}
+
+fn is_low(free: u64, total: u64) -> bool {
+    free < (total / 10).min(LOW_SPACE)
+}
+
+fn check_path(root: &Path) -> PathBuf {
+    root.join("check.json")
+}
+
+/// How far the check of stored data was. If that is lost, it starts over.
+fn read_check(root: &Path) -> Progress {
+    let json = std::fs::read(check_path(root)).unwrap_or_default();
+    serde_json::from_slice(&json).unwrap_or_default()
 }
 
 /// A chunk's address, in a quarter of the memory.
@@ -1266,6 +1428,75 @@ mod tests {
         let size = |repo: &str| (day.repos[repo].used_bytes, day.repos[repo].backup_bytes);
         assert_eq!(size("laptop"), (Some(9), Some(3)));
         assert_eq!(size("desktop"), (Some(6), Some(6)), "chunks count once in a repository");
+    }
+
+    #[test]
+    fn a_changed_list_of_files_is_noticed() {
+        let (_dir, store) = store();
+        let summary = store.create_snapshot("laptop", snapshot("laptop", vec![])).unwrap();
+        let path = store.snapshot_path("laptop", &summary.id).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        assert_eq!(store.get_snapshot("laptop", &summary.id).unwrap().entries.len(), 1);
+
+        // Still a manifest, but of another file.
+        let text = String::from_utf8(good.clone()).unwrap();
+        std::fs::write(&path, text.replace("file.bin", "file.bim")).unwrap();
+        let read = store.get_snapshot("laptop", &summary.id);
+        assert!(matches!(read, Err(StoreError::DamagedList { .. })), "{read:?}");
+        store.measure().unwrap();
+        let damaged = store.damaged_snapshots().unwrap();
+        assert_eq!((damaged[0].id.as_str(), damaged[0].files), (summary.id.as_str(), None));
+        store.delete_snapshot("laptop", &summary.id).unwrap();
+        assert!(store.damaged_snapshots().unwrap().is_empty(), "gone without measuring again");
+
+        // Any other byte counts too, except in the name of the checksum.
+        let name = good.len() - CHECKSUM_LEN..good.len() - CHECKSUM_LEN + CHECKSUM.len();
+        for at in (0..good.len()).filter(|at| !name.contains(at)) {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            std::fs::write(&path, &bad).unwrap();
+            assert!(store.get_snapshot("laptop", &summary.id).is_err(), "byte {at}");
+        }
+
+        // One from before there were checksums.
+        let start = good.len() - CHECKSUM_LEN;
+        std::fs::write(&path, [&good[..start], b"}"].concat()).unwrap();
+        assert_eq!(store.get_snapshot("laptop", &summary.id).unwrap().id, summary.id);
+    }
+
+    #[test]
+    fn damaged_snapshots_are_named_until_a_backup_repairs_them() {
+        let (_dir, store) = store();
+        let hash = stored(&store, b"a photo");
+        let whole = store.create_snapshot("desktop", snapshot("desktop", vec![])).unwrap();
+        assert!(store.damaged_snapshots().is_none(), "nobody has looked yet");
+        store.measure().unwrap();
+        assert!(store.damaged_snapshots().unwrap().is_empty());
+
+        std::fs::write(plain_path(&store, &hash), b"a phot0").unwrap();
+        while crate::check::step(&store, jiff::Timestamp::now(), |_| {}).is_zero() {}
+        assert!(store.has_changed(), "so that it is measured again");
+        store.measure().unwrap();
+        let damaged = store.damaged_snapshots().unwrap();
+        assert_eq!(damaged.len(), 1);
+        assert_eq!(damaged[0].repo, "laptop");
+        assert_ne!(damaged[0].id, whole.id);
+        assert_eq!((damaged[0].files, damaged[0].example.as_deref()), (Some(1), Some("file.bin")));
+
+        // Chunks count as soon as they are here, staged or not.
+        store.put_chunk(&hash, b"a photo").unwrap();
+        store.measure().unwrap();
+        assert!(store.damaged_snapshots().unwrap().is_empty());
+    }
+
+    #[test]
+    fn space_runs_low_before_it_runs_out() {
+        let gib = 1024 * 1024 * 1024;
+        assert!(is_low(9 * gib, 100 * gib) && !is_low(11 * gib, 100 * gib));
+        assert!(is_low(99 * gib, 10_000 * gib) && !is_low(101 * gib, 10_000 * gib));
+        let (_dir, store) = store();
+        let space = store.disk_space().unwrap();
+        assert!(space.free_bytes <= space.total_bytes);
     }
 
     #[test]
@@ -1585,7 +1816,7 @@ mod tests {
         let old = filetime::FileTime::from_system_time(SystemTime::now() - GC_GRACE * 2);
         filetime::set_file_mtime(plain_path(&store, &hash), old).unwrap();
         std::fs::write(store.snapshot_path("laptop", &id).unwrap(), b"{").unwrap();
-        assert!(matches!(store.collect_garbage(), Err(StoreError::Corrupt { .. })));
+        assert!(matches!(store.collect_garbage(), Err(StoreError::DamagedList { .. })));
         assert!(store.has_chunk(&hash));
     }
 

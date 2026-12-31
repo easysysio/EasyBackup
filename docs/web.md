@@ -11,7 +11,7 @@ A session ends after two hours without use, or twelve in all.
 
 | Tab | What it is for |
 | --- | --- |
-| **Overview** | Late machines, statistics, old backups, compression |
+| **Overview** | Late machines, damaged backups, statistics, email alerts, old backups, compression |
 | **Repositories** | What is kept of each machine |
 | **Snapshots** | Browse a backup, filter it, download files, delete it |
 | **Clients** | Add and revoke machines, and see when each last backed up |
@@ -87,6 +87,49 @@ deleted once a day, and their space is free a day later.
   making up dates. It can still replace the backup of the current day, and in time
   those of later weeks and months, so choose rules that reach back further than a
   problem may go unnoticed.
+
+## Automatic check
+
+Once a month, the server reads all stored data, to find out what its disk has damaged
+while a machine may still have the same files. It does so slowly, so backups hardly
+notice. **Overview** shows when the last check finished, and names the backups that
+cannot be restored in full, with the files. Administrators see all of them, and
+everybody else their own.
+
+- **Damaged data is stored again** by the next backup, if the file has not changed on
+  the machine since. Otherwise that version of the file is lost.
+- **A backup whose list of files is damaged** cannot be repaired. Click **Forget** next
+  to it: until then, the server frees no space, as it cannot tell what that backup
+  needs.
+- **Damage in one place can mean more to come.** Check the health of the server's disk,
+  and have [a second copy](server.md#back-up-the-server) of the server's data.
+
+## Disk space
+
+Administrators see how much is free on the server's disk. **Overview** warns when it is
+less than a tenth, or less than 100 GiB on a big disk. Backups fail once the disk is
+full, so set a [rule for old backups](#old-backups) or add space before that.
+
+## Email alerts
+
+Under **Overview → Email alerts**, an administrator enters a mail server and one or more
+addresses to write to. **Send a test** tells whether it works.
+
+An email comes when:
+
+- a machine is [late](#late-backups);
+- a job failed three times in a day, with no backup of that machine since;
+- a stored backup is damaged, or the automatic check cannot go on;
+- the server's disk is almost full.
+
+Each problem makes one email, and another one a week later if it is still there.
+
+- **Many providers want an app password** instead of the one you sign in with, such as
+  Gmail. Look for it in the security settings of your account there.
+- **The password stays on the server,** in a file that only the server's account can read.
+  The page never shows it again.
+- **If the server is off, nobody writes.** After it starts, late machines have 90 minutes
+  to catch up before you hear about them.
 
 ## Compression
 

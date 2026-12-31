@@ -16,11 +16,13 @@ use easybackup_core::client::{Client, Trust};
 use easybackup_core::config::{BackupJob, ClientConfig};
 use easybackup_core::pattern::PatternSet;
 use easybackup_core::protocol::{
-    FailureReport, History, IdentityKind, NewClientResponse, RegisterRequest,
+    FailureReport, Health, History, IdentityKind, NewClientResponse, RegisterRequest,
 };
 use easybackup_core::restore::{self, RestoreOptions};
+use easybackup_server::alerts::Alerts;
 use easybackup_server::api::{self, AppState};
 use easybackup_server::auth::Auth;
+use easybackup_server::mail::Mailer;
 use easybackup_server::serve::serve;
 use easybackup_server::store::Store;
 use easybackup_server::tls::ServerTls;
@@ -32,6 +34,8 @@ struct TestServer {
     address: SocketAddr,
     tls: Option<ServerTls>,
     auth: Arc<Auth>,
+    store: Arc<Store>,
+    mail: Arc<Mailer>,
     data: tempfile::TempDir,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -50,10 +54,12 @@ impl TestServer {
         let data = tempfile::tempdir().expect("temp dir");
         let tls = secure.then(|| ServerTls::load_or_generate(data.path()).expect("certificate"));
         let auth = Arc::new(Auth::new(data.path(), tokens.iter().map(ToString::to_string), false));
-        let store = Store::open(data.path()).expect("open store");
+        let store = Arc::new(Store::open(data.path()).expect("open store"));
+        let mail = Arc::new(Mailer::new(data.path()));
         let state = AppState {
-            store: Arc::new(store),
+            store: store.clone(),
             auth: auth.clone(),
+            mail: mail.clone(),
             max_chunk_bytes: 8 * 1024 * 1024,
             serve_web,
             secure,
@@ -76,7 +82,16 @@ impl TestServer {
                 .expect("serve");
         });
 
-        Self { address, tls, auth, data, shutdown: Some(shutdown_tx), thread: Some(thread) }
+        Self {
+            address,
+            tls,
+            auth,
+            store,
+            mail,
+            data,
+            shutdown: Some(shutdown_tx),
+            thread: Some(thread),
+        }
     }
 
     fn https_client(&self, trust: Trust) -> Client {
@@ -1475,4 +1490,183 @@ fn a_client_that_is_still_sending_learns_why_it_is_refused() {
             .unwrap_or_else(|e| panic!("{what}: no answer: {e}"));
         assert!(line.starts_with(&format!("HTTP/1.1 {status} ")), "{what}: {line:?}");
     }
+}
+
+/// A mail server that takes everything, does not know TLS, and hands over what
+/// it was told until each connection ended.
+fn mail_server() -> (u16, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let mut told = String::new();
+            let mut in_message = false;
+            let mut answer = "220 test";
+            loop {
+                if !answer.is_empty() && write!(stream, "{answer}\r\n").is_err() {
+                    break;
+                }
+                let Some(Ok(line)) = lines.next() else { break };
+                told.push_str(&line);
+                told.push('\n');
+                let word = line.split(' ').next().unwrap_or_default();
+                answer = match word {
+                    "." if in_message => {
+                        in_message = false;
+                        "250 ok"
+                    }
+                    _ if in_message => "",
+                    "EHLO" => "250-test\r\n250 AUTH PLAIN",
+                    "AUTH" => "235 ok",
+                    "DATA" => {
+                        in_message = true;
+                        "354 go on"
+                    }
+                    "QUIT" => "221 bye",
+                    _ => "250 ok",
+                };
+            }
+            if sender.send(told).is_err() {
+                return;
+            }
+        }
+    });
+    (port, receiver)
+}
+
+#[test]
+fn administrators_hear_about_problems_by_email() {
+    const PASSWORD: &str = "correct horse battery";
+    let server = TestServer::start();
+    let credentials = &server.auth.credentials;
+    credentials.add_user("admin", PASSWORD, true).unwrap();
+    credentials.add_user("dana", PASSWORD, false).unwrap();
+    let agent = browser();
+    let send = |method: &str, path: &str, credentials: (&str, &str), body: serde_json::Value| {
+        let request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("http://{}{path}", server.address))
+            .header(credentials.0, credentials.1)
+            .header("X-EasyBackup", "web")
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .unwrap();
+        agent.run(request).unwrap()
+    };
+    let none = serde_json::Value::Null;
+    let sign_in = |name: &str| {
+        let body = serde_json::json!({ "username": name, "password": PASSWORD });
+        let response = send("POST", "/v1/session", ("X-Nothing", ""), body);
+        let cookie = response.headers()["set-cookie"].to_str().unwrap();
+        cookie.split(';').next().unwrap().to_string()
+    };
+    let (admin, dana) = (sign_in("admin"), sign_in("dana"));
+    let (port, inbox) = mail_server();
+    let next = || inbox.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+    let settings = |security: &str| {
+        serde_json::json!({
+            "host": "127.0.0.1", "port": port, "security": security,
+            "username": "backup", "password": "mail secret",
+            "from": "backup@example.com", "to": ["admin@example.com"],
+        })
+    };
+
+    // Whoever may choose the mail server gets to see what it is sent.
+    let bearer = format!("Bearer {TOKEN}");
+    for (method, path) in [
+        ("GET", "/v1/mail"),
+        ("PUT", "/v1/mail"),
+        ("DELETE", "/v1/mail"),
+        ("POST", "/v1/mail/test"),
+    ] {
+        for who in [("Cookie", dana.as_str()), ("Authorization", bearer.as_str())] {
+            let response = send(method, path, who, settings("none"));
+            assert_eq!(response.status(), 403, "{method} {path}");
+        }
+    }
+    let admin = ("Cookie", admin.as_str());
+    let mut alerts = Alerts::new(server.store.clone(), server.auth.clone(), server.mail.clone());
+    let now = jiff::Timestamp::now();
+    let long = std::time::Duration::from_secs(24 * 60 * 60);
+    assert_eq!(send("POST", "/v1/mail/test", admin, none.clone()).status(), 404);
+
+    // This mail server has no TLS, so it does not get the password.
+    assert_eq!(send("PUT", "/v1/mail", admin, settings("starttls")).status(), 204);
+    let mut failed = send("POST", "/v1/mail/test", admin, none.clone());
+    assert_eq!(failed.status(), 502);
+    let failed = failed.body_mut().read_to_string().unwrap();
+    assert!(failed.contains("STARTTLS"), "{failed}");
+    let told = next();
+    assert!(!told.contains("AUTH") && !told.contains("MAIL"), "{told}");
+
+    assert_eq!(send("PUT", "/v1/mail", admin, settings("none")).status(), 204);
+    assert_eq!(send("POST", "/v1/mail/test", admin, none.clone()).status(), 204);
+    let told = next();
+    assert!(told.contains("AUTH PLAIN") && told.contains("Subject: EasyBackup: test"), "{told}");
+    assert!(told.contains("RCPT TO:<admin@example.com>"), "{told}");
+    let info = send("GET", "/v1/mail", admin, none.clone()).body_mut().read_to_string().unwrap();
+    assert!(info.contains("last_sent_at") && !info.contains("mail secret"), "{info}");
+
+    // Nothing is wrong yet, unless this disk is full.
+    let low = server.store.disk_space().is_some_and(|space| space.low);
+    alerts.look(now, long);
+    if low {
+        next();
+    }
+    assert!(inbox.try_recv().is_err());
+
+    // Damage, a job that failed three times, and a machine from long ago.
+    let source = make_source();
+    backup::backup(&server.client(), &options("photos", source.path()), &mut |_| {}).unwrap();
+    let hash = blake3::hash(b"hello easybackup").to_hex().to_string();
+    std::fs::write(server.data.path().join("objects").join(&hash[..2]).join(&hash), b"?").unwrap();
+    assert!(server.store.get_chunk(&hash).is_err());
+    server.store.measure().unwrap();
+    let report =
+        FailureReport { job: "docs".into(), error: "no such folder".into(), seconds_ago: 0 };
+    for _ in 0..3 {
+        server.client().report_failure("desk", &report).unwrap();
+    }
+    server.client().report_failure("once", &report).unwrap();
+    server.auth.credentials.add_client("laptop", "laptop", None).unwrap();
+    let path = server.data.path().join("auth/credentials.json");
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    stored["clients"][0]["created_at"] = "2026-01-01T00:00:00Z".into();
+    std::fs::write(&path, stored.to_string()).unwrap();
+
+    alerts.look(now, std::time::Duration::ZERO);
+    // Quoted-printable breaks long lines.
+    let told = next().replace("=\n", "");
+    assert!(told.contains("Subject: EasyBackup: 2 problems"), "{told}");
+    assert!(told.contains("hello.txt") && told.contains("no such folder"), "{told}");
+    assert!(!told.contains("laptop") && !told.contains("once"), "{told}");
+    alerts.look(now, long);
+    let told = next().replace("=\n", "");
+    assert!(told.contains("Subject: EasyBackup: laptop has stopped backing up"), "{told}");
+
+    // Said once, also after a restart.
+    alerts.look(now, long);
+    Alerts::new(server.store.clone(), server.auth.clone(), server.mail.clone()).look(now, long);
+    assert!(inbox.try_recv().is_err());
+
+    // On the web page, people only see what is theirs.
+    let health = |who| -> Health {
+        send("GET", "/v1/health", who, none.clone()).body_mut().read_json().unwrap()
+    };
+    let seen = health(admin);
+    assert_eq!(seen.damaged.unwrap()[0].example.as_deref(), Some("hello.txt"));
+    assert!(seen.disk.is_some());
+    let seen = health(("Cookie", dana.as_str()));
+    assert!(seen.damaged.unwrap().is_empty() && seen.disk.is_none());
+
+    assert_eq!(send("DELETE", "/v1/mail", admin, none.clone()).status(), 204);
+    assert_eq!(
+        send("GET", "/v1/mail", admin, none.clone()).body_mut().read_to_string().unwrap(),
+        "null"
+    );
 }

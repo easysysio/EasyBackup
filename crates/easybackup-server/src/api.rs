@@ -16,9 +16,9 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router, middleware};
 use easybackup_core::manifest::{EntryKind, PROTOCOL_VERSION, Snapshot, SnapshotSummary};
 use easybackup_core::protocol::{
-    ChangePasswordRequest, ClientInfo, ErrorBody, FailureReport, GcReport, History, Identity,
-    MAX_ASKED_CHUNKS, MAX_CHECKED_CHUNKS, MAX_HISTORY_DAYS, MAX_MANIFEST_BYTES,
-    MissingChunksRequest, MissingChunksResponse, NewClientRequest, NewClientResponse,
+    ChangePasswordRequest, ClientInfo, ErrorBody, FailureReport, GcReport, Health, History,
+    Identity, MAX_ASKED_CHUNKS, MAX_CHECKED_CHUNKS, MAX_HISTORY_DAYS, MAX_MANIFEST_BYTES, MailInfo,
+    MailSettings, MissingChunksRequest, MissingChunksResponse, NewClientRequest, NewClientResponse,
     NewUserRequest, RegisterRequest, RepoInfo, RetentionPreview, RetentionRules, ServerInfo,
     ServerSettings, ServerStats, SetLateAfterRequest, SetOwnerRequest, SetPasswordRequest,
     SignInRequest, UserInfo,
@@ -27,6 +27,7 @@ use tower_http::timeout::RequestBodyTimeoutLayer;
 
 use crate::auth::{Auth, Principal, Refusal, SESSION_COOKIE, SignInError};
 use crate::credentials::{CredentialError, User};
+use crate::mail::{MailError, Mailer};
 use crate::refusal;
 use crate::store::{Store, StoreError};
 
@@ -39,6 +40,7 @@ const MAX_CREDENTIAL_BYTES: usize = 16 * 1024;
 pub struct AppState {
     pub store: Arc<Store>,
     pub auth: Arc<Auth>,
+    pub mail: Arc<Mailer>,
     pub max_chunk_bytes: usize,
     /// Serve the browser interface at `/`.
     pub serve_web: bool,
@@ -73,11 +75,17 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/repos/{repo}/owner", put(set_owner))
         .layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES));
 
+    let mail = Router::new()
+        .route("/v1/mail", get(mail_info).put(set_mail).delete(remove_mail))
+        .route("/v1/mail/test", post(test_mail))
+        .layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES));
+
     let rest = Router::new()
         .route("/v1/whoami", get(whoami))
         .route("/v1/repos", get(list_repos))
         .route("/v1/stats", get(stats))
         .route("/v1/history", get(history))
+        .route("/v1/health", get(health))
         .route(
             "/v1/repos/{repo}/failures",
             post(report_failure).layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES)),
@@ -96,6 +104,7 @@ pub fn router(state: AppState) -> Router {
         .merge(manifests)
         .merge(clients)
         .merge(users)
+        .merge(mail)
         .merge(rest)
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
 
@@ -484,16 +493,25 @@ async fn list_clients(
     let mut clients = state.auth.clients()?;
     clients.retain(|client| person.may_use(&client.repo));
     let clients = blocking(state, move |store| {
-        let now = jiff::Timestamp::now();
-        for client in &mut clients {
-            let last = store.last_backup(&client.repo)?;
-            client.late = is_late(client, last, now);
-            client.last_backup = last.map(|time| time.to_string());
-        }
+        note_last_backups(store, &mut clients)?;
         Ok(clients)
     })
     .await?;
     Ok(Json(clients))
+}
+
+/// Adds what only the storage knows.
+pub(crate) fn note_last_backups(
+    store: &Store,
+    clients: &mut [ClientInfo],
+) -> Result<(), StoreError> {
+    let now = jiff::Timestamp::now();
+    for client in clients {
+        let last = store.last_backup(&client.repo)?;
+        client.late = is_late(client, last, now);
+        client.last_backup = last.map(|time| time.to_string());
+    }
+    Ok(())
 }
 
 /// Whether a machine has gone without a backup for too long. A new one, or one
@@ -672,6 +690,70 @@ async fn history(
     })
     .await
     .map(Json)
+}
+
+/// Whether what is stored can be restored, and whether there is room for more.
+async fn health(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Health>, ApiError> {
+    blocking(state, move |store| {
+        let mut check = store.check().info();
+        if !principal.is_admin() {
+            // Names files on the server.
+            check.problem = None;
+        }
+        let damaged = store.damaged_snapshots().map(|damaged| {
+            damaged.iter().filter(|snapshot| principal.may_use(&snapshot.repo)).cloned().collect()
+        });
+        let disk = if principal.is_admin() { store.disk_space() } else { None };
+        Ok(Health { check, damaged, disk })
+    })
+    .await
+    .map(Json)
+}
+
+async fn mail_info(
+    State(state): State<AppState>,
+    _: AccountAdmin,
+) -> Result<Json<Option<MailInfo>>, ApiError> {
+    Ok(Json(off_thread(move || state.mail.info()).await??))
+}
+
+async fn set_mail(
+    State(state): State<AppState>,
+    AccountAdmin(admin): AccountAdmin,
+    Json(new): Json<MailSettings>,
+) -> Result<StatusCode, ApiError> {
+    let host = new.host.clone();
+    off_thread(move || state.mail.set(new)).await??;
+    tracing::info!(host, "how to send alerts was set by {admin}");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_mail(
+    State(state): State<AppState>,
+    AccountAdmin(admin): AccountAdmin,
+) -> Result<StatusCode, ApiError> {
+    off_thread(move || state.mail.remove()).await??;
+    tracing::info!("alerts by email were turned off by {admin}");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Answers once the mail server has taken the email, or did not.
+async fn test_mail(
+    State(state): State<AppState>,
+    AccountAdmin(admin): AccountAdmin,
+) -> Result<StatusCode, ApiError> {
+    let text = format!(
+        "This is a test from the EasyBackup server on {}. It will write to you when a machine \
+         stops backing up, a job keeps failing, a stored backup is damaged or its disk is almost \
+         full.\n",
+        easybackup_core::util::hostname()
+    );
+    off_thread(move || state.mail.send("EasyBackup: test", text)).await??;
+    tracing::info!("a test email was sent by {admin}");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// A machine tells that a job failed, which nobody else would know.
@@ -983,6 +1065,10 @@ impl From<StoreError> for ApiError {
                 "chunk contents do not match the address they were uploaded under".into(),
             ),
             error @ StoreError::Damaged(_) => ApiError(StatusCode::GONE, error.to_string()),
+            StoreError::DamagedList { ref id, ref reason } => {
+                tracing::error!(snapshot = id, reason, "a list of files is damaged");
+                ApiError(StatusCode::GONE, error.to_string())
+            }
             StoreError::Io { ref source, .. }
                 if matches!(
                     source.kind(),
@@ -999,6 +1085,22 @@ impl From<StoreError> for ApiError {
                 ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal storage error".into())
             }
         }
+    }
+}
+
+impl From<MailError> for ApiError {
+    fn from(error: MailError) -> Self {
+        let status = match &error {
+            MailError::Invalid(_) => StatusCode::BAD_REQUEST,
+            MailError::NotSet => StatusCode::NOT_FOUND,
+            MailError::NotSent(_) => StatusCode::BAD_GATEWAY,
+            MailError::Io { .. } => {
+                tracing::error!(%error, "could not use the mail settings");
+                let message = "the server cannot use its mail settings".into();
+                return ApiError(StatusCode::INTERNAL_SERVER_ERROR, message);
+            }
+        };
+        ApiError(status, error.to_string())
     }
 }
 

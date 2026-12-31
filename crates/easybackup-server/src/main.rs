@@ -8,13 +8,15 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tower_http::trace::TraceLayer;
 
+use easybackup_server::alerts::{self, Alerts};
 use easybackup_server::api::{self, AppState};
 use easybackup_server::auth::{self, Auth};
 use easybackup_server::credentials::CredentialStore;
+use easybackup_server::mail::Mailer;
 use easybackup_server::serve::serve;
 use easybackup_server::store::{self, Store};
 use easybackup_server::tls::{self, ServerTls};
-use easybackup_server::{history, retention};
+use easybackup_server::{check, history, retention};
 
 const DEFAULT_MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
@@ -216,6 +218,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         store: Arc::new(store),
         auth: Arc::new(auth),
+        mail: Arc::new(Mailer::new(&args.data)),
         max_chunk_bytes: args.max_chunk_bytes,
         serve_web: !args.no_web,
         secure: tls.is_some(),
@@ -224,6 +227,8 @@ async fn main() -> Result<()> {
 
     retention::run_daily(state.store.clone());
     history::keep_measuring(state.store.clone());
+    check::keep_checking(state.store.clone());
+    alerts::keep_looking(Alerts::new(state.store.clone(), state.auth.clone(), state.mail.clone()));
     let app = api::router(state).layer(TraceLayer::new_for_http());
 
     let bound = listener.local_addr().unwrap_or(args.listen);

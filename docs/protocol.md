@@ -81,6 +81,11 @@ whatever name it carries, and refuse any other.
 | `PUT` | `/v1/chunks/{hash}` | raw chunk bytes | `201` stored, `200` already present |
 | `GET` | `/v1/chunks/{hash}` | — | raw chunk bytes |
 | `GET` | `/v1/history?days=30` | — | `History`: the latest 1 to 366 days, oldest first, with `backups`, `failed`, `uploaded_bytes` and the like for each repository of the caller, and the jobs that failed, newest first |
+| `GET` | `/v1/health` | — | `Health`: how far the monthly `check` of all data is, the `damaged` snapshots of the caller, and for administrators the free space on the `disk` |
+| `GET` | `/v1/mail` | — | `MailInfo`, without the password, or `null`; signed-in administrators |
+| `PUT` | `/v1/mail` | `{"host": "…", "port": 587, "security": "starttls", "username": "…", "password": "…", "from": "…", "to": ["…"]}` | `204`; signed-in administrators. `security` may also be `tls` or `none`. Without `password`, the stored one stays, if host, port, security and user name do |
+| `DELETE` | `/v1/mail` | — | `204`; signed-in administrators |
+| `POST` | `/v1/mail/test` | — | `204` once the mail server took it, `502` with the reason if not; signed-in administrators |
 | `POST` | `/v1/repos/{repo}/failures` | `{"job": "…", "error": "…", "seconds_ago": 0}` | `204`; a machine tells that a job failed, for people to see. Servers before 0.1.5 answer `404` |
 | `GET` | `/v1/snapshots` | — | `SnapshotSummary[]`, newest first, all repositories |
 | `POST` | `/v1/repos/{repo}/snapshots` | `Snapshot` | `201` with the stored `SnapshotSummary` |
@@ -121,7 +126,8 @@ Failures carry `{"error": "<human readable>"}`, except those found before a requ
 understood, such as a body that is not valid JSON, which are plain text. Storing a snapshot that refers to chunks the
 server does not hold answers `409`; upload them and try again. A chunk that turns
 out to be damaged on the server's disk answers `410`, and is missing from then on,
-so that the next backup uploads it again. `507` means that the server's disk is
+so that the next backup uploads it again. A snapshot whose manifest is damaged there
+answers `410` too. `507` means that the server's disk is
 full.
 
 ## Backing up
@@ -202,3 +208,6 @@ clients.
 Unknown fields are ignored, and missing optional fields fall back to their
 defaults, so a newer client can add information without breaking an older
 server's ability to store and return the manifest.
+
+On its disk, the server ends each manifest with a field `checksum`: the BLAKE3 hash of
+all bytes before that field. It is for the server alone, which checks it on every read.

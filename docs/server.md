@@ -122,9 +122,11 @@ list of files of a very large backup can reach.
 ├── objects/        file contents, split into chunks named after their hash
 ├── packed/         the same, compressed
 ├── repos/          the snapshots of each machine
-├── auth/           people and machines, with hashes of their secrets
+├── auth/           people and machines, with hashes of their secrets, and the mail server
 ├── tls/            the generated certificate and its private key
 ├── history/        a small file for each day, for the graphs
+├── check.json      how far the automatic check is
+├── alerts.json     which problems an email was sent about
 ├── retention.json  how many backups to keep
 └── settings.json   how to compress
 ```

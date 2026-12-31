@@ -20,6 +20,8 @@ const state = {
   repos: [],
   // What administrators set for old backups; null for everybody else.
   retention: null,
+  // How alerts are sent; null if they are not, or for everybody else.
+  mail: null,
   snapshots: [],
   manifest: null,
   entryFilter: "",
@@ -172,6 +174,8 @@ function showSignIn(message) {
   state.who = null;
   state.manifest = null;
   state.retention = null;
+  state.mail = null;
+  renderHealth(null);
   clearHistory();
   byId("who").textContent = "";
   byId("snapshot-detail").hidden = true;
@@ -181,6 +185,7 @@ function showSignIn(message) {
   if (byId("token-dialog").open) closeTokenDialog();
   if (byId("password-dialog").open) closePasswordDialog();
   if (byId("retention-dialog").open) byId("retention-dialog").close();
+  closeMailDialog();
   byId("user-form").reset();
   byId("change-password").hidden = true;
   byId("password").value = "";
@@ -296,7 +301,7 @@ for (const tab of document.querySelectorAll(".tab")) {
 // ---- rendering ------------------------------------------------------------
 
 // `stats` covers the whole server, so only administrators get it.
-function renderStats(stats) {
+function renderStats(stats, disk) {
   const latest = state.repos.reduce(
     (newest, repo) => (repo.latest_snapshot > newest ? repo.latest_snapshot : newest),
     "",
@@ -307,6 +312,7 @@ function renderStats(stats) {
         ["Snapshots", String(stats.snapshots)],
         ["Chunks stored", stats.objects.toLocaleString()],
         ["Space used", formatBytes(stats.object_bytes)],
+        ...(disk ? [["Free on the disk", formatBytes(disk.free_bytes)]] : []),
       ]
     : [
         ["Your machines", String(state.clients.length)],
@@ -576,22 +582,27 @@ async function loadEverything() {
     }
   };
   const { admin } = state.who;
-  const [stats, settings, retention, repos, clients, users] = await Promise.all([
+  const [stats, settings, retention, repos, clients, users, health, mail] = await Promise.all([
     part(admin, "/v1/stats"),
     part(admin, "/v1/settings"),
     part(admin, "/v1/retention"),
     part(true, "/v1/repos", []),
     part(true, "/v1/clients", []),
     part(managesUsers(), "/v1/users", []),
+    part(true, "/v1/health"),
+    part(managesUsers(), "/v1/mail"),
   ]);
   if (turn !== asked.everything) return;
   state.retention = retention;
   state.repos = repos;
   state.clients = clients;
   state.users = users;
+  state.mail = mail;
   renderClients();
   renderUsers();
-  renderStats(stats);
+  renderStats(stats, health && health.disk);
+  renderHealth(health);
+  renderMail();
   renderLate();
   if (settings) renderCompression(settings.compression);
   renderRetention();
@@ -727,6 +738,175 @@ function renderLate() {
         }),
   );
 }
+
+// ---- stored data ----------------------------------------------------------
+
+const MAX_DAMAGED = 5;
+
+function describeDamage({ created_at, id, files, example }) {
+  const taken = created_at ? formatTime(created_at) : id;
+  if (!files) {
+    const rest = state.who.admin ? " The server frees no space until you forget it." : "";
+    return `${taken}: nothing can be restored, as the list of files is damaged.${rest} `;
+  }
+  return `${taken}: ${files === 1 ? example : `${files} files, such as ${example}`}`;
+}
+
+/** Null after signing out, or if the server could not say. */
+function renderHealth(health) {
+  const { check = null, damaged = null, disk = null } = health || {};
+  byId("disk-card").hidden = !disk || !disk.low;
+  if (disk) {
+    byId("disk-text").textContent =
+      `${formatBytes(disk.free_bytes)} of ${formatBytes(disk.total_bytes)} are free. Backups fail ` +
+      "once the disk is full. Keep fewer old backups, or add space.";
+  }
+
+  const repos = Map.groupBy(damaged || [], (snapshot) => snapshot.repo);
+  byId("damage-card").hidden = repos.size === 0;
+  byId("damage-list").replaceChildren(
+    ...[...repos].map(([repo, snapshots]) =>
+      el("div", {}, [
+        el("strong", { text: repo }),
+        el("ul", {}, [
+          ...snapshots.slice(0, MAX_DAMAGED).map((snapshot) =>
+            el("li", {}, [
+              describeDamage(snapshot),
+              // It may not be in the list of snapshots, and is of no use.
+              state.who.admin && !snapshot.files
+                ? el("button", {
+                    class: "link",
+                    text: "Forget",
+                    onclick: () => forgetSnapshot(snapshot),
+                  })
+                : null,
+            ]),
+          ),
+          snapshots.length > MAX_DAMAGED
+            ? el("li", { text: `and ${snapshots.length - MAX_DAMAGED} more` })
+            : null,
+        ]),
+      ]),
+    ),
+  );
+
+  byId("check-card").hidden = !check;
+  if (!check) return;
+  const parts = [];
+  if (check.finished_at) parts.push(`Last completed ${formatTime(check.finished_at)}.`);
+  if (check.started_at && check.percent < 100) {
+    parts.push(`${check.finished_at ? "The next one" : "The first check"} is ${check.percent}% done.`);
+  }
+  if (!check.started_at) parts.push("The first check starts in a minute.");
+  if (damaged && damaged.length === 0) parts.push("No stored backup is known to be damaged.");
+  byId("check-status").textContent = parts.join(" ");
+  byId("check-problem").textContent = check.problem ? `It cannot go on: ${check.problem}` : "";
+  byId("check-problem").hidden = !check.problem;
+}
+
+// ---- email alerts ---------------------------------------------------------
+
+function renderMail() {
+  const { mail } = state;
+  byId("mail-status").textContent = mail
+    ? `Alerts go to ${mail.to.join(", ")}.`
+    : "Off. Nobody is told until they open this page.";
+  byId("mail-change").textContent = mail ? "Change…" : "Set up…";
+  byId("mail-test").hidden = byId("mail-remove").hidden = !mail;
+  byId("mail-problem").hidden = !mail || !mail.last_error;
+  byId("mail-problem").textContent = (mail && mail.last_error) || "";
+}
+
+function openMailDialog() {
+  const mail = state.mail || { to: [], from: "", host: "", port: 587, security: "starttls" };
+  byId("mail-form").reset();
+  byId("mail-error").hidden = true;
+  byId("mail-to").value = mail.to.join(", ");
+  byId("mail-from").value = mail.from;
+  byId("mail-host").value = mail.host;
+  byId("mail-port").value = mail.port;
+  byId("mail-security").value = mail.security;
+  byId("mail-username").value = mail.username || "";
+  byId("mail-password").placeholder = mail.username ? "unchanged" : "none";
+  byId("mail-dialog").showModal();
+}
+
+/** Leaves no password behind. */
+function closeMailDialog() {
+  byId("mail-form").reset();
+  if (byId("mail-dialog").open) byId("mail-dialog").close();
+}
+
+const MAIL_PORTS = { starttls: "587", tls: "465", none: "25" };
+
+byId("mail-security").addEventListener("change", () => {
+  // Only one that goes with another choice, and not one that somebody typed.
+  if (Object.values(MAIL_PORTS).includes(byId("mail-port").value)) {
+    byId("mail-port").value = MAIL_PORTS[byId("mail-security").value];
+  }
+});
+byId("mail-change").addEventListener("click", openMailDialog);
+byId("mail-cancel").addEventListener("click", closeMailDialog);
+byId("mail-dialog").addEventListener("cancel", closeMailDialog);
+byId("mail-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.target.querySelector("button[type=submit]");
+  button.disabled = true;
+  try {
+    await api("/v1/mail", {
+      method: "PUT",
+      body: JSON.stringify({
+        to: byId("mail-to").value.split(/[\s,;]+/).filter(Boolean),
+        from: byId("mail-from").value.trim(),
+        host: byId("mail-host").value.trim(),
+        port: Number(byId("mail-port").value),
+        security: byId("mail-security").value,
+        username: byId("mail-username").value.trim() || null,
+        password: byId("mail-password").value || null,
+      }),
+    });
+    closeMailDialog();
+    toast("Saved. Send a test to see whether it works.");
+    await loadEverything();
+  } catch (error) {
+    if (byId("mail-dialog").open) {
+      byId("mail-error").textContent = error.message;
+      byId("mail-error").hidden = false;
+    } else {
+      toast(error.message, true);
+    }
+  } finally {
+    button.disabled = false;
+  }
+});
+
+byId("mail-test").addEventListener("click", async () => {
+  const button = byId("mail-test");
+  button.disabled = true;
+  try {
+    await api("/v1/mail/test", { method: "POST" });
+    toast("Sent. It should arrive in a moment.");
+  } catch (error) {
+    toast(error.message, true);
+  }
+  button.disabled = false;
+  await loadEverything().catch((error) => toast(error.message, true));
+});
+
+byId("mail-remove").addEventListener("click", async () => {
+  const confirmed = await confirmAction(
+    "Turn email alerts off?",
+    "The mail server's settings and its password are deleted. Problems are only on this page then.",
+  );
+  if (!confirmed) return;
+  try {
+    await api("/v1/mail", { method: "DELETE" });
+    toast("Email alerts are off");
+    await loadEverything();
+  } catch (error) {
+    toast(error.message, true);
+  }
+});
 
 function renderClients() {
   const rows = state.clients.map((client) => {

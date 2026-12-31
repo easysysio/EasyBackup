@@ -29,6 +29,13 @@ client that knows the hash of a piece of data can therefore tell whether the ser
 has it, and fetch it. Knowing the hash takes having had the data, or a snapshot that
 lists it.
 
+## The mail server's password
+
+If you set up [email alerts](web.md#email-alerts), the server has to store that password
+as it is. It is in a file that only the server's account can read, and the web page never
+shows it. It is only sent over an encrypted connection, or to a mail server on the same
+machine. Use an app password, or an account just for this.
+
 ## If a machine is hacked
 
 It can read its own backups, and add new ones. It cannot delete backups, or see

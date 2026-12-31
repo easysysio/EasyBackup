@@ -19,6 +19,11 @@
 //! GET    /v1/stats                         storage totals (administrators)
 //! GET    /v1/history?days=30               what happened on each day
 //! POST   /v1/repos/{repo}/failures         tell that a job failed
+//! GET    /v1/health                        damaged backups, and the free space
+//! GET    /v1/mail                          who gets alerts (signed-in administrators)
+//! PUT    /v1/mail                          send them by email (signed-in administrators)
+//! DELETE /v1/mail                          send none (signed-in administrators)
+//! POST   /v1/mail/test                     send a test (signed-in administrators)
 //! POST   /v1/maintenance/gc                delete unused chunks (administrators)
 //! POST   /v1/session/password              change your own password
 //! GET    /v1/users                         list accounts (signed-in administrators)
@@ -319,6 +324,111 @@ pub struct History {
     pub days: Vec<HistoryDay>,
     /// Newest first.
     pub failures: Vec<FailedJob>,
+}
+
+/// The check that reads everything the server stores, about once a month.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckInfo {
+    /// When the latest one started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// How much of it is done.
+    pub percent: u32,
+    /// When one last got to the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    /// Why it does not get on; only administrators get to know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// A snapshot that cannot be restored, or not all of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DamagedSnapshot {
+    pub repo: String,
+    pub id: String,
+    /// When the server stored it, if its id tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// How many files miss some of their data. Left out if the list of files is
+    /// damaged itself, and nothing can be restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
+    /// The path of the first of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example: Option<String>,
+}
+
+/// The disk that the server stores everything on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskSpace {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    /// Whether it is time to do something about it.
+    pub low: bool,
+}
+
+/// `GET /v1/health`: whether what is stored is all right, as far as it belongs
+/// to the caller.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Health {
+    pub check: CheckInfo,
+    /// Newest first; left out until the server has looked, soon after it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damaged: Option<Vec<DamagedSnapshot>>,
+    /// Only administrators get to know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskSpace>,
+}
+
+/// How the connection to a mail server is protected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailSecurity {
+    /// TLS from the start, mostly on port 465.
+    Tls,
+    /// TLS after a first plain word, mostly on port 587. Never without.
+    #[default]
+    Starttls,
+    /// None, for a mail server on the same machine or network.
+    None,
+}
+
+/// `PUT /v1/mail`: how to send alerts, and to whom.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailSettings {
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub security: MailSecurity,
+    /// Left out for a mail server that does not ask who sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Left out to keep the one that is stored, as long as it goes to the same
+    /// server for the same user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    pub from: String,
+    pub to: Vec<String>,
+}
+
+/// `GET /v1/mail`: the settings, without the password, and how it goes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MailInfo {
+    pub host: String,
+    pub port: u16,
+    pub security: MailSecurity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    pub from: String,
+    pub to: Vec<String>,
+    /// Since the server started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sent_at: Option<String>,
+    /// Why the latest email could not be sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// How many days one `GET /v1/history` may ask for.
