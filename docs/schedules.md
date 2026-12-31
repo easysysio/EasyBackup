@@ -70,10 +70,14 @@ registers it with systemd, launchd or the Windows Task Scheduler, and
 - Jobs run one at a time.
 
 !!! note "On macOS"
-    Documents, Desktop and similar folders are protected. Give the `easybackup`
-    program **Full Disk Access** under **System Settings → Privacy & Security**,
-    or their files are left out. After an upgrade, check with `job list` that nothing
-    is skipped; if it is, remove `easybackup` there and add it again.
+    Documents, Desktop, Downloads and similar folders are protected, and backing
+    them up fails with "Operation not permitted". Add **EasyBackup** from
+    Applications under **System Settings → Privacy & Security → Full Disk Access**,
+    turn it on, and restart the Mac.
+
+    macOS may forget this after an upgrade. If a job fails or skips files again,
+    remove EasyBackup from that list and add it again. For `easybackup` commands
+    in a terminal, the terminal needs the same access.
 
 On Linux, `agent install` needs systemd. With another init system, have it run
 `easybackup agent run`.
