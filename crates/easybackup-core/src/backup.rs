@@ -394,16 +394,6 @@ struct ScannedEntry {
     kind: EntryKind,
 }
 
-/// What to do about a folder that macOS keeps even from root, such as Downloads.
-/// Ordinary permissions fail with another number, `EACCES`.
-fn privacy_hint(error: &std::io::Error) -> Option<&'static str> {
-    const EPERM: i32 = 1;
-    (cfg!(target_os = "macos") && error.raw_os_error() == Some(EPERM)).then_some(
-        "macOS protects it. Allow EasyBackup under System Settings > Privacy & Security > Full \
-         Disk Access, then restart the Mac. For a command in a terminal, allow the terminal too",
-    )
-}
-
 /// Depth-first walk in sorted order, so two runs over the same tree produce
 /// manifests that diff cleanly.
 fn scan(
@@ -424,13 +414,13 @@ fn scan(
             // would store an empty snapshot and call it a backup.
             Err(error) if dir == root => {
                 let context = format!("could not read the directory {}", dir.display());
-                return Err(match privacy_hint(&error) {
+                return Err(match crate::privacy::hint(&error) {
                     Some(hint) => Error::other(format!("{context}: {hint}")),
                     None => Error::io(context, error),
                 });
             }
             Err(error) => {
-                let reason = privacy_hint(&error).map_or(error.to_string(), str::to_string);
+                let reason = crate::privacy::hint(&error).map_or(error.to_string(), str::to_string);
                 warnings.push(format!("skipped {}: {reason}", dir.display()));
                 continue;
             }
@@ -670,13 +660,6 @@ impl<'a> Uploader<'a> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn folders_that_macos_protects_come_with_advice() {
-        let advice = |number| privacy_hint(&std::io::Error::from_raw_os_error(number));
-        assert_eq!(advice(1).is_some(), cfg!(target_os = "macos"));
-        assert!(advice(13).is_none(), "an ordinary permission");
-    }
 
     #[test]
     fn an_unreadable_source_is_an_error_not_an_empty_backup() {

@@ -71,13 +71,16 @@ registers it with systemd, launchd or the Windows Task Scheduler, and
 
 !!! note "On macOS"
     Documents, Desktop, Downloads and similar folders are protected, and backing
-    them up fails with "Operation not permitted". Add **EasyBackup** from
-    Applications under **System Settings → Privacy & Security → Full Disk Access**,
-    turn it on, and restart the Mac.
+    them up fails until you give **EasyBackup** Full Disk Access. When a scheduled
+    backup needs it, EasyBackup shows a notice with buttons that take you there.
 
-    macOS may forget this after an upgrade. If a job fails or skips files again,
-    remove EasyBackup from that list and add it again. For `easybackup` commands
-    in a terminal, the terminal needs the same access.
+    To do it yourself, add EasyBackup from Applications under **System Settings →
+    Privacy & Security → Full Disk Access** and turn it on. Scheduled backups
+    notice that by themselves; if they still fail, restart the Mac.
+
+    macOS may forget this after an upgrade. Then remove EasyBackup from that list
+    and add it again. For `easybackup` commands in a terminal, the terminal needs
+    the same access.
 
 On Linux, `agent install` needs systemd. With another init system, have it run
 `easybackup agent run`.

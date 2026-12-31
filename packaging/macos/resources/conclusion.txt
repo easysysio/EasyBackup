@@ -1,0 +1,8 @@
+EasyBackup is installed. You will find it in Applications.
+
+One more step, if you back up Downloads, Documents, Desktop or similar folders: macOS protects them, and only you can let EasyBackup read them.
+
+1. Open System Settings > Privacy & Security > Full Disk Access.
+2. Add EasyBackup from Applications, and turn it on.
+
+If this was an update, macOS may have forgotten it: remove EasyBackup from that list and add it again. EasyBackup tells you when this is needed.

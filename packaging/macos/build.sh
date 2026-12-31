@@ -73,6 +73,7 @@ cat > "$work/distribution.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
   <title>EasyBackup $version</title>
+  <conclusion file="conclusion.txt" mime-type="text/plain"/>
   <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
   <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
   <volume-check><allowed-os-versions><os-version min="$minimum"/></allowed-os-versions></volume-check>
@@ -85,5 +86,6 @@ package="dist/EasyBackup-$version-macos.pkg"
 sign=()
 if [[ -n "${INSTALLER_IDENTITY:-}" ]]; then sign=(--sign "$INSTALLER_IDENTITY"); fi
 productbuild --distribution "$work/distribution.xml" --package-path "$work" \
+  --resources packaging/macos/resources \
   ${sign[@]+"${sign[@]}"} "$package" > /dev/null
 echo "$package"

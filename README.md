@@ -303,8 +303,9 @@ Notes per system:
 - **Linux** needs systemd for `agent install`. A user's agent stops at logout
   unless you run `loginctl enable-linger`. With another init system, have it run
   `easybackup agent run`.
-- **macOS** protects Documents, Desktop and similar folders: give the
-  `easybackup` program Full Disk Access in System Settings, or those jobs fail.
+- **macOS** protects Documents, Desktop and similar folders: give
+  EasyBackup Full Disk Access in System Settings, or those jobs fail. The window
+  tells you when it is missing, and takes you there.
 - **Windows** opens a console window for a moment when the agent starts.
 
 If you would rather use cron or your own timer, `easybackup backup` is all it

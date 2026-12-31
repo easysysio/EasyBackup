@@ -26,7 +26,7 @@ use easybackup_core::chunker::hash_chunk;
 use easybackup_core::config::ClientConfig;
 use easybackup_core::error::IoContext;
 use easybackup_core::service::{Scope, Service};
-use easybackup_core::{Error, util};
+use easybackup_core::{Error, privacy, util};
 use serde::{Deserialize, Serialize};
 
 use crate::worker::backup_progress;
@@ -48,6 +48,7 @@ pub enum Operation {
     Write(Box<ClientConfig>),
     RunJob(String),
     InstallAgent,
+    RestartAgent,
     RemoveAgent,
 }
 
@@ -73,6 +74,8 @@ pub struct Settings {
     pub agent_running: bool,
     /// Only if it was asked for.
     pub agent_installed: Option<bool>,
+    /// Whether macOS keeps protected folders from backups.
+    pub blocked: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,12 +92,18 @@ fn perform(
 ) -> Result<Reply> {
     let scope = Scope::for_config(&files.config);
     Ok(match operation {
-        Operation::Read { service } => Reply::Settings(Box::new(Settings {
-            config: ClientConfig::stored_at(&files.config)?,
-            state: State::load(files),
-            agent_running: agent::is_running(files),
-            agent_installed: service.then(|| Service::is_installed(scope)),
-        })),
+        Operation::Read { service } => {
+            let agent_running = agent::is_running(files);
+            // Without an agent to ask, what this program may read says most.
+            let asked = if agent_running { agent::is_blocked(files) } else { None };
+            Reply::Settings(Box::new(Settings {
+                config: ClientConfig::stored_at(&files.config)?,
+                state: State::load(files),
+                agent_running,
+                agent_installed: service.then(|| Service::is_installed(scope)),
+                blocked: asked.or_else(privacy::is_blocked),
+            }))
+        }
         Operation::Write(config) => {
             config.save_to(&files.config)?;
             Reply::Done("settings saved".into())
@@ -107,13 +116,6 @@ fn perform(
             let service = Service::new(&files.config, scope)?;
             service.install()?;
             let mut message = "scheduled backups are on".to_string();
-            if cfg!(target_os = "macos") {
-                message.push_str(&format!(
-                    ". For Documents, Desktop and similar folders, give {} Full Disk Access in \
-                     System Settings",
-                    service.program.display()
-                ));
-            }
             if service.is_replaceable() {
                 message.push_str(&format!(
                     ". It runs as root, so move {} somewhere only an administrator can change it",
@@ -121,6 +123,14 @@ fn perform(
                 ));
             }
             Reply::Done(message)
+        }
+        Operation::RestartAgent => {
+            Service::restart(scope)?;
+            Reply::Done(
+                "scheduled backups were restarted. If macOS still blocks them, this shows here \
+                 again in a moment"
+                    .into(),
+            )
         }
         Operation::RemoveAgent => {
             Service::uninstall(scope)?;

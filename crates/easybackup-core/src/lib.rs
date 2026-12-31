@@ -23,6 +23,7 @@ pub mod config;
 pub mod error;
 pub mod manifest;
 pub mod pattern;
+pub mod privacy;
 pub mod protocol;
 pub mod restore;
 pub mod schedule;

@@ -48,6 +48,7 @@ pub enum Job {
         name: String,
     },
     InstallAgent(Access),
+    RestartAgent(Access),
     RemoveAgent(Access),
 }
 
@@ -65,6 +66,7 @@ impl Job {
             Job::CollectGarbage => "collecting garbage…".into(),
             Job::RunScheduled { name, .. } => format!("running {name}…"),
             Job::InstallAgent(_) => "switching scheduled backups on…".into(),
+            Job::RestartAgent(_) => "restarting scheduled backups…".into(),
             Job::RemoveAgent(_) => "switching scheduled backups off…".into(),
         }
     }
@@ -200,6 +202,7 @@ fn execute(job: Job, client: &Client, send: &impl Fn(Event)) -> Result<(), Error
             client.whoami()?;
             report(access.call(Operation::InstallAgent, &progress)?, send);
         }
+        Job::RestartAgent(access) => report(access.call(Operation::RestartAgent, &progress)?, send),
         Job::RemoveAgent(access) => report(access.call(Operation::RemoveAgent, &progress)?, send),
     }
     Ok(())

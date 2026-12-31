@@ -79,6 +79,11 @@ impl Service {
         platform::install(self)
     }
 
+    /// Starts an installed service again.
+    pub fn restart(scope: Scope) -> Result<()> {
+        platform::restart(scope)
+    }
+
     pub fn uninstall(scope: Scope) -> Result<()> {
         platform::uninstall(scope)
     }
@@ -309,6 +314,10 @@ mod platform {
         systemctl(service.scope, &["restart", SYSTEMD_UNIT]).map(|_| ())
     }
 
+    pub fn restart(scope: Scope) -> Result<()> {
+        systemctl(scope, &["restart", SYSTEMD_UNIT]).map(|_| ())
+    }
+
     pub fn uninstall(scope: Scope) -> Result<()> {
         let path = unit_path(scope)?;
         systemctl(scope, &["disable", "--now", SYSTEMD_UNIT])?;
@@ -360,6 +369,11 @@ mod platform {
                 }
             }
         }
+    }
+
+    pub fn restart(scope: Scope) -> Result<()> {
+        let service = format!("{}/{LAUNCHD_LABEL}", domain(scope)?);
+        run("launchctl", &["kickstart", "-k", &service]).map(|_| ())
     }
 
     pub fn uninstall(scope: Scope) -> Result<()> {
@@ -415,6 +429,12 @@ mod platform {
         run("schtasks", &["/Run", "/TN", &name]).map(|_| ())
     }
 
+    pub fn restart(scope: Scope) -> Result<()> {
+        let name = task_name(scope);
+        let _ = run("schtasks", &["/End", "/TN", &name]);
+        run("schtasks", &["/Run", "/TN", &name]).map(|_| ())
+    }
+
     pub fn uninstall(scope: Scope) -> Result<()> {
         let name = task_name(scope);
         let _ = run("schtasks", &["/End", "/TN", &name]);
@@ -438,6 +458,10 @@ mod platform {
     }
 
     pub fn install(_service: &Service) -> Result<()> {
+        unsupported()
+    }
+
+    pub fn restart(_scope: Scope) -> Result<()> {
         unsupported()
     }
 

@@ -18,9 +18,10 @@ use easybackup_core::schedule::Schedule;
 use easybackup_core::service::Scope;
 use easybackup_core::tls::Fingerprint;
 use easybackup_core::util::{format_bytes, format_local_time, machine_name};
-use easybackup_core::{Client, VERSION};
+use easybackup_core::{Client, VERSION, privacy};
 
 use crate::helper::{Access, Settings};
+use crate::notice::{self, Choice};
 use crate::worker::{self, Event, Job};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +72,8 @@ struct ScheduleView {
     agent_running: bool,
     /// Unknown until it has been asked for.
     agent_installed: Option<bool>,
+    /// Some of the jobs are of folders that macOS does not let them read.
+    blocked: bool,
     error: Option<String>,
 }
 
@@ -115,6 +118,10 @@ pub struct App {
     /// `None` until an administrator has unlocked the machine's settings.
     access: Option<Access>,
     schedule: Option<ScheduleView>,
+    /// macOS kept something from the last backup that was started here.
+    denied: bool,
+    /// Somebody has seen that notice and does not want to act on it now.
+    notice_hidden: bool,
     job_name: String,
     job_path: String,
     job_schedule: String,
@@ -164,6 +171,8 @@ impl App {
             access: None,
             files,
             schedule: None,
+            denied: false,
+            notice_hidden: false,
             job_name: String::new(),
             job_path: String::new(),
             job_schedule: "daily 02:00".into(),
@@ -350,6 +359,7 @@ impl App {
                 }
                 Event::BackupFinished(outcome) => {
                     self.schedule = None;
+                    self.denied = is_denied(&outcome.warnings);
                     let stats = &outcome.summary.stats;
                     let dry_run = outcome.summary.id == DRY_RUN_ID;
                     let mut text = if dry_run {
@@ -468,6 +478,7 @@ impl App {
                 }
                 Event::Failed(message) => {
                     self.schedule = None;
+                    self.denied |= is_denied(std::slice::from_ref(&message));
                     if let Some(registration) = &mut self.registration {
                         registration.submitted = false;
                         self.client = None;
@@ -581,6 +592,7 @@ impl App {
                     jobs: Vec::new(),
                     agent_running: false,
                     agent_installed: installed,
+                    blocked: false,
                     error: Some(error.to_string()),
                 },
             });
@@ -591,7 +603,9 @@ impl App {
 
 impl ScheduleView {
     fn new(settings: Settings) -> Self {
-        let Settings { config, state, agent_running, agent_installed } = settings;
+        let Settings { config, state, agent_running, agent_installed, blocked } = settings;
+        let blocked = blocked == Some(true)
+            && config.jobs.iter().any(|job| !job.paused && privacy::is_protected(&job.path));
         let now = jiff::Zoned::now();
         let jobs = config.jobs.into_iter().map(|job| {
             let status = state.status(&job);
@@ -612,6 +626,7 @@ impl ScheduleView {
             jobs: jobs.collect(),
             agent_running,
             agent_installed,
+            blocked,
             error: None,
         }
     }
@@ -646,6 +661,9 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.tab, Tab::Server, "Server");
             });
             ui.separator();
+            if matches!(self.tab, Tab::Backup | Tab::Schedule) {
+                self.access_notice(ui, &ctx);
+            }
             match self.tab {
                 Tab::Backup => self.backup_tab(ui, &ctx),
                 Tab::Schedule => self.schedule_tab(ui, &ctx),
@@ -661,6 +679,43 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Helps with Full Disk Access on macOS, while backups are missing it.
+    fn access_notice(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if !cfg!(target_os = "macos") || self.notice_hidden {
+            return;
+        }
+        let view = self.schedule_view();
+        let agent_installed = view.is_some_and(|view| view.agent_installed == Some(true));
+        if !self.denied && !self.schedule.as_ref().is_some_and(|view| view.blocked) {
+            return;
+        }
+        // The agent notices by itself when it gets the access.
+        ctx.request_repaint_after(SCHEDULE_REFRESH);
+        match notice::show(ui, self.busy.is_none()) {
+            Some(Choice::OpenSettings) => {
+                if let Err(error) = notice::open_settings() {
+                    self.fail(error.to_string());
+                }
+            }
+            Some(Choice::ShowProgram) => {
+                if let Err(error) = notice::show_program() {
+                    self.fail(error.to_string());
+                }
+            }
+            Some(Choice::CheckAgain) => {
+                self.denied = false;
+                self.schedule = None;
+                match self.access.clone().filter(|_| agent_installed) {
+                    Some(access) => self.start(Job::RestartAgent(access), Some(ctx)),
+                    None => self
+                        .note("if macOS still blocks it, quit EasyBackup and open it again".into()),
+                }
+            }
+            Some(Choice::Hide) => self.notice_hidden = true,
+            None => {}
+        }
+    }
+
     /// Shown instead of everything else until an administrator agrees.
     fn locked(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.vertical_centered(|ui| {
@@ -1493,6 +1548,11 @@ fn elide(text: &str, max: usize) -> String {
     format!("…{tail}")
 }
 
+/// Whether macOS is the reason for one of these.
+fn is_denied(messages: &[String]) -> bool {
+    messages.iter().any(|message| message.contains(privacy::HINT))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1581,6 +1641,35 @@ mod tests {
         assert!(!text.contains("restoring…"), "{text}");
         assert!(text.contains("1 COULD NOT BE RESTORED"), "{text}");
         assert!(text.contains("could not restore a.txt: gone"), "{text}");
+    }
+
+    #[test]
+    fn missing_access_to_protected_folders_is_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(ClientFiles::new(dir.path().join("config.json")), &ctx);
+        let shows = |app: &mut App, tab, folder: &str, blocked| {
+            let mut config = ClientConfig::default();
+            config.jobs.push(BackupJob::new("job", folder, Schedule::Manual));
+            app.schedule =
+                Some(ScheduleView::new(Settings { config, blocked, ..Settings::default() }));
+            app.tab = tab;
+            draw(app, &ctx).contains("Open System Settings")
+        };
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(shows(&mut app, Tab::Schedule, "/Users/me/Downloads", Some(true)), mac);
+        assert_eq!(shows(&mut app, Tab::Backup, "/Users/me/Downloads", Some(true)), mac);
+        assert!(!shows(&mut app, Tab::Restore, "/Users/me/Downloads", Some(true)));
+        assert!(!shows(&mut app, Tab::Schedule, "/Users/me/Downloads", Some(false)));
+        assert!(!shows(&mut app, Tab::Schedule, "/Users/me/Downloads", None));
+        assert!(!shows(&mut app, Tab::Schedule, "/Users/me/Code", Some(true)));
+
+        // A backup that ran into it counts, wherever the folder is.
+        let failure = format!("could not read the directory /x: {}", privacy::HINT);
+        app.events.0.send(Event::Failed(failure)).unwrap();
+        assert_eq!(shows(&mut app, Tab::Backup, "/Users/me/Code", None), mac);
+        app.notice_hidden = true;
+        assert!(!shows(&mut app, Tab::Backup, "/Users/me/Code", None));
     }
 
     #[test]

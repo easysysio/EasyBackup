@@ -5,15 +5,16 @@
 //! off at 02:00 catches up when it wakes, and edits to the config file take
 //! effect without a restart.
 //!
-//! It shares three files with the commands and the window, all beside the
+//! It shares a few files with the commands and the window, all beside the
 //! config file: the state (what each job last did), a lock held while a job
-//! runs, and a lock held for as long as an agent is alive.
+//! runs, a lock held for as long as an agent is alive, and on macOS whether the
+//! system lets the agent read protected folders.
 
 use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ use crate::backup::{self, BackupOptions, BackupOutcome, Progress};
 use crate::config::{BackupJob, ClientConfig};
 use crate::error::{Error, IoContext, Result};
 use crate::pattern::PatternSet;
+use crate::privacy;
 use crate::protocol::FailureReport;
 use crate::schedule::Schedule;
 use crate::util::format_bytes;
@@ -35,6 +37,9 @@ const LAST_RETRY_MINUTES: i64 = 60;
 
 /// The log is started afresh past this size, keeping one older file.
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+/// How often to look whether macOS still refuses protected folders.
+const ACCESS_CHECK: Duration = Duration::from_secs(30);
 
 /// How many failures to keep for a server that is away.
 const MAX_UNREPORTED: usize = 50;
@@ -62,6 +67,10 @@ impl ClientFiles {
 
     fn agent_lock(&self) -> PathBuf {
         self.config.with_extension("agent.lock")
+    }
+
+    fn access(&self) -> PathBuf {
+        self.config.with_extension("access.json")
     }
 
     pub fn log(&self) -> PathBuf {
@@ -274,10 +283,69 @@ pub fn is_running(files: &ClientFiles) -> bool {
     matches!(lock(&files.agent_lock()), Ok(None))
 }
 
+/// Whether macOS keeps protected folders from the running agent, which only the
+/// agent itself can find out. `None` if it did not say.
+pub fn is_blocked(files: &ClientFiles) -> Option<bool> {
+    serde_json::from_slice(&std::fs::read(files.access()).ok()?).ok()?
+}
+
+/// Keeps an eye on Full Disk Access, on macOS.
+#[derive(Default)]
+struct AccessWatch {
+    checked: Option<Instant>,
+    /// What was last recorded.
+    blocked: Option<bool>,
+    /// Whether a new process was refused as well when this one last looked.
+    new_ones_blocked: bool,
+}
+
+impl AccessWatch {
+    /// True if the agent has to start again to get access that was given since
+    /// it started.
+    fn look(&mut self, files: &ClientFiles, log: &mut Log) -> bool {
+        if !cfg!(target_os = "macos")
+            || self.checked.is_some_and(|checked| checked.elapsed() < ACCESS_CHECK)
+        {
+            return false;
+        }
+        let first = self.checked.replace(Instant::now()).is_none();
+        let blocked = privacy::is_blocked();
+        if first || blocked != self.blocked {
+            self.blocked = blocked;
+            let recorded = serde_json::to_vec(&blocked)
+                .map_err(std::io::Error::from)
+                .and_then(|text| crate::util::write_private(&files.access(), &text));
+            if let Err(error) = recorded {
+                log.line(&format!("could not record the access to protected folders: {error}"));
+            }
+            match blocked {
+                Some(true) => log.line(
+                    "macOS keeps Documents, Desktop and similar folders from the agent until \
+                     EasyBackup has Full Disk Access",
+                ),
+                Some(false) if !first => log.line("macOS lets the agent read every folder now"),
+                _ => {}
+            }
+        }
+        let new_ones = if blocked == Some(true) { privacy::is_blocked_afresh() } else { None };
+        self.restart_helps(new_ones)
+    }
+
+    /// Only if a new process used to be refused too. Starting again would
+    /// otherwise change nothing, and go on for ever.
+    fn restart_helps(&mut self, new_ones_blocked: Option<bool>) -> bool {
+        let before = std::mem::replace(&mut self.new_ones_blocked, new_ones_blocked == Some(true));
+        before && new_ones_blocked == Some(false)
+    }
+}
+
 /// Runs jobs as they fall due, until the process is stopped.
 ///
 /// Being killed is fine at any moment: chunks already uploaded are found again
 /// by the next run, and a job that was cut off is due again at once.
+///
+/// Returns without an error only to be started again by launchd, which is what
+/// keeps an agent with a log file going on macOS.
 pub fn run(files: &ClientFiles, log: &mut Log) -> Result<()> {
     if let Some(parent) = files.config.parent() {
         std::fs::create_dir_all(parent).path_context("create", parent)?;
@@ -287,7 +355,14 @@ pub fn run(files: &ClientFiles, log: &mut Log) -> Result<()> {
 
     log.line(&format!("agent {} started, using {}", crate::VERSION, files.config.display()));
     let mut last_problem = None;
+    let mut access = AccessWatch::default();
     loop {
+        if access.look(files, log) {
+            log.line("EasyBackup has Full Disk Access now; restarting to use it");
+            if matches!(log, Log::File(_)) {
+                return Ok(());
+            }
+        }
         match run_due(files, log) {
             // Something ran, which took time: look again straight away.
             Ok(true) => {
@@ -465,6 +540,28 @@ mod tests {
 
     fn ran(started: &str, failures: u32) -> JobStatus {
         JobStatus { last_started: Some(at(started).timestamp()), failures, ..JobStatus::default() }
+    }
+
+    #[test]
+    fn the_agent_starts_again_only_when_that_gives_it_access() {
+        let mut watch = AccessWatch::default();
+        assert!(!watch.restart_helps(Some(false)), "a restart has not helped before");
+        assert!(!watch.restart_helps(Some(true)));
+        assert!(!watch.restart_helps(None));
+        assert!(!watch.restart_helps(Some(false)), "no telling what it was before");
+        assert!(!watch.restart_helps(Some(true)));
+        assert!(watch.restart_helps(Some(false)));
+    }
+
+    #[test]
+    fn the_agent_says_whether_it_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ClientFiles::new(dir.path().join("config.json"));
+        assert_eq!(is_blocked(&files), None);
+        let mut watch = AccessWatch::default();
+        assert!(!watch.look(&files, &mut Log::File(files.log())));
+        let expected = if cfg!(target_os = "macos") { privacy::is_blocked() } else { None };
+        assert_eq!(is_blocked(&files), expected);
     }
 
     #[test]

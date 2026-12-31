@@ -7,6 +7,7 @@
 mod app;
 mod elevate;
 mod helper;
+mod notice;
 mod worker;
 
 use std::path::PathBuf;

@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- On a Mac, EasyBackup notices when macOS blocks it from folders such as Downloads, takes you to the setting that allows it, and restarts scheduled backups once it is allowed.
+- The last page of the Mac installer explains Full Disk Access.
+
 ### Changed
 
 - When macOS protects a folder such as Downloads, the error says to allow EasyBackup under Full Disk Access.
