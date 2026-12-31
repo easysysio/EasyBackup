@@ -80,6 +80,8 @@ whatever name it carries, and refuse any other.
 | `POST` | `/v1/repos/{repo}/chunks/check` | `{"hashes": [...]}`, at most 64 | `{"missing": [...]}`: those that are missing, or damaged |
 | `PUT` | `/v1/chunks/{hash}` | raw chunk bytes | `201` stored, `200` already present |
 | `GET` | `/v1/chunks/{hash}` | — | raw chunk bytes |
+| `GET` | `/v1/history?days=30` | — | `History`: the latest 1 to 366 days, oldest first, with `backups`, `failed`, `uploaded_bytes` and the like for each repository of the caller, and the jobs that failed, newest first |
+| `POST` | `/v1/repos/{repo}/failures` | `{"job": "…", "error": "…", "seconds_ago": 0}` | `204`; a machine tells that a job failed, for people to see. Servers before 0.1.5 answer `404` |
 | `GET` | `/v1/snapshots` | — | `SnapshotSummary[]`, newest first, all repositories |
 | `POST` | `/v1/repos/{repo}/snapshots` | `Snapshot` | `201` with the stored `SnapshotSummary` |
 | `GET` | `/v1/repos/{repo}/snapshots` | — | `SnapshotSummary[]`, newest first |
@@ -111,8 +113,8 @@ contain, and streams the chunks in order with `Content-Length` and a
 the ones the web interface offers; a client restoring a whole tree should fetch
 chunks itself and write them to disk.
 
-The server also serves its web interface at `/`, with `/app.js` and
-`/styles.css`. Those three are the only non-`/v1` paths, they are unauthenticated
+The server also serves its web interface at `/`, with `/app.js`,
+`/charts.js` and `/styles.css`. Those four are the only non-`/v1` paths, they are unauthenticated
 (the page holds no data of its own), and `--no-web` removes them.
 
 Failures carry `{"error": "<human readable>"}`, except those found before a request is

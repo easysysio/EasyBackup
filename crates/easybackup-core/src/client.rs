@@ -17,9 +17,9 @@ use crate::manifest::{
     PROTOCOL_VERSION, Snapshot, SnapshotSummary, validate_hash, validate_repo_name,
 };
 use crate::protocol::{
-    ErrorBody, GcReport, Identity, MAX_ASKED_CHUNKS, MAX_CHECKED_CHUNKS, MAX_MANIFEST_BYTES,
-    MissingChunksRequest, MissingChunksResponse, NewClientResponse, RegisterRequest, RepoInfo,
-    ServerInfo, ServerStats,
+    ErrorBody, FailureReport, GcReport, Identity, MAX_ASKED_CHUNKS, MAX_CHECKED_CHUNKS,
+    MAX_MANIFEST_BYTES, MissingChunksRequest, MissingChunksResponse, NewClientResponse,
+    RegisterRequest, RepoInfo, ServerInfo, ServerStats,
 };
 use crate::tls::{Fingerprint, Observed, TlsConnector};
 
@@ -32,6 +32,8 @@ const PATIENCE: Duration = Duration::from_secs(5 * 60);
 /// For the server to act on a manifest: it checks that every chunk is there,
 /// and may have to finish a cleanup first.
 const LONG_PATIENCE: Duration = Duration::from_secs(60 * 60);
+/// For telling the server that a job failed.
+const REPORT_PATIENCE: Duration = Duration::from_secs(20);
 /// The slowest link worth waiting for, in bytes per second.
 const SLOWEST_LINK: u64 = 4 * 1024;
 
@@ -286,6 +288,22 @@ impl Client {
                 .read_to_vec()
                 .map_err(|e| Error::Transport(format!("could not read `{path}`: {e}")))
         })
+    }
+
+    /// Tells the server that a job failed. Tried once and not for long: whoever
+    /// waits for the job already knows.
+    pub fn report_failure(&self, repo: &str, report: &FailureReport) -> Result<()> {
+        validate_repo_name(repo)?;
+        let url = self.url(&format!("/v1/repos/{repo}/failures"));
+        let res = self
+            .authorize(self.agent.post(&url))
+            .content_type("application/json")
+            .config()
+            .timeout_global(Some(REPORT_PATIENCE))
+            .build()
+            .send(&serde_json::to_vec(report)?[..])
+            .map_err(|e| self.transport_error(e))?;
+        check_status(res).map(|_| ())
     }
 
     pub fn create_snapshot(&self, snapshot: &Snapshot) -> Result<SnapshotSummary> {

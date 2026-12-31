@@ -16,11 +16,12 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router, middleware};
 use easybackup_core::manifest::{EntryKind, PROTOCOL_VERSION, Snapshot, SnapshotSummary};
 use easybackup_core::protocol::{
-    ChangePasswordRequest, ClientInfo, ErrorBody, GcReport, Identity, MAX_ASKED_CHUNKS,
-    MAX_CHECKED_CHUNKS, MAX_MANIFEST_BYTES, MissingChunksRequest, MissingChunksResponse,
-    NewClientRequest, NewClientResponse, NewUserRequest, RegisterRequest, RepoInfo,
-    RetentionPreview, RetentionRules, ServerInfo, ServerSettings, ServerStats, SetLateAfterRequest,
-    SetOwnerRequest, SetPasswordRequest, SignInRequest, UserInfo,
+    ChangePasswordRequest, ClientInfo, ErrorBody, FailureReport, GcReport, History, Identity,
+    MAX_ASKED_CHUNKS, MAX_CHECKED_CHUNKS, MAX_HISTORY_DAYS, MAX_MANIFEST_BYTES,
+    MissingChunksRequest, MissingChunksResponse, NewClientRequest, NewClientResponse,
+    NewUserRequest, RegisterRequest, RepoInfo, RetentionPreview, RetentionRules, ServerInfo,
+    ServerSettings, ServerStats, SetLateAfterRequest, SetOwnerRequest, SetPasswordRequest,
+    SignInRequest, UserInfo,
 };
 use tower_http::timeout::RequestBodyTimeoutLayer;
 
@@ -76,6 +77,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/whoami", get(whoami))
         .route("/v1/repos", get(list_repos))
         .route("/v1/stats", get(stats))
+        .route("/v1/history", get(history))
+        .route(
+            "/v1/repos/{repo}/failures",
+            post(report_failure).layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BYTES)),
+        )
         .route("/v1/snapshots", get(list_all_snapshots))
         .route("/v1/repos/{repo}/chunks/missing", post(missing_chunks))
         .route("/v1/repos/{repo}/chunks/check", post(check_chunks))
@@ -112,6 +118,7 @@ pub fn router(state: AppState) -> Router {
         router = router
             .route("/", get(web_index))
             .route("/app.js", get(web_script))
+            .route("/charts.js", get(web_charts))
             .route("/styles.css", get(web_styles));
     } else {
         router = router.route("/", get(web_disabled));
@@ -238,6 +245,10 @@ async fn web_index() -> impl IntoResponse {
 
 async fn web_script() -> impl IntoResponse {
     web_asset("text/javascript; charset=utf-8", include_str!("web/app.js"))
+}
+
+async fn web_charts() -> impl IntoResponse {
+    web_asset("text/javascript; charset=utf-8", include_str!("web/charts.js"))
 }
 
 async fn web_styles() -> impl IntoResponse {
@@ -631,6 +642,54 @@ async fn stats(
         ));
     }
     blocking(state, |store| store.stats()).await.map(Json)
+}
+
+#[derive(serde::Deserialize)]
+struct HistoryQuery {
+    #[serde(default = "a_month")]
+    days: u32,
+}
+
+fn a_month() -> u32 {
+    30
+}
+
+/// What happened on each of the latest days, in the repositories that the caller
+/// may use.
+async fn history(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<HistoryQuery>,
+) -> Result<Json<History>, ApiError> {
+    if !(1..=MAX_HISTORY_DAYS).contains(&query.days) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("ask for 1 to {MAX_HISTORY_DAYS} days"),
+        ));
+    }
+    blocking(state, move |store| {
+        Ok(store.history().latest(query.days, principal.is_admin(), |repo| principal.may_use(repo)))
+    })
+    .await
+    .map(Json)
+}
+
+/// A machine tells that a job failed, which nobody else would know.
+async fn report_failure(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(repo): Path<String>,
+    Json(report): Json<FailureReport>,
+) -> Result<StatusCode, ApiError> {
+    tracing::warn!(repo, job = ?report.job, error = ?report.error, "a job of {principal} failed");
+    blocking(state, move |store| {
+        easybackup_core::manifest::validate_repo_name(&repo)
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        store.history().note_failure(&repo, &report);
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_all_snapshots(

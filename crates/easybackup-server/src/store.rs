@@ -26,14 +26,15 @@
 //! a directory of their own because versions before 0.1.3 would take them for
 //! damaged; this way those just do not see them.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
+use crate::history::{History, Size, today};
 use easybackup_core::manifest::{Snapshot, SnapshotSummary, validate_hash, validate_repo_name};
 use easybackup_core::protocol::{
     Compression, GcReport, RepoInfo, RetentionRules, ServerSettings, ServerStats,
@@ -139,6 +140,11 @@ pub struct Store {
     /// Held while chunks are collected: two at once would only be in the way.
     collecting: Mutex<()>,
     settings: Mutex<ServerSettings>,
+    history: History,
+    /// Set when snapshots or chunks come or go, until they are measured again.
+    changed: AtomicBool,
+    /// The day of the last measurement.
+    measured: Mutex<Option<jiff::civil::Date>>,
 }
 
 /// Chunks that are in `tmp/`, by hash.
@@ -218,6 +224,7 @@ impl Store {
                 .map_err(io(format!("could not create {}", path.display())))?;
         }
         let store = Self {
+            history: History::new(&root),
             root,
             gc_lock: RwLock::new(()),
             temp_counter: AtomicU64::new(0),
@@ -227,9 +234,14 @@ impl Store {
             storing: Mutex::default(),
             collecting: Mutex::default(),
             settings: Mutex::default(),
+            changed: AtomicBool::default(),
+            measured: Mutex::default(),
         };
         *lock(&store.settings) = store.read_settings();
         store.recover_staged()?;
+        if !store.history.exists() {
+            store.begin_history();
+        }
         Ok(store)
     }
 
@@ -296,6 +308,72 @@ impl Store {
         let mut settings = lock(&self.settings);
         self.write_atomically(&path, &json)?;
         *settings = new;
+        Ok(())
+    }
+
+    // ---- history ----------------------------------------------------------
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    fn begin_history(&self) {
+        let begun = self.list_all_snapshots().map(|snapshots| self.history.begin(&snapshots));
+        match begun {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "could not start the history"),
+            Err(error) => tracing::warn!(%error, "could not start the history"),
+        }
+    }
+
+    /// Whether [`measure`](Self::measure) would find something new.
+    pub fn has_changed(&self) -> bool {
+        self.changed.load(Ordering::Relaxed) || *lock(&self.measured) != Some(today())
+    }
+
+    /// Notes how much space each repository takes, and would take without
+    /// deduplication and compression. Reads every manifest.
+    pub fn measure(&self) -> Result<()> {
+        self.changed.store(false, Ordering::Relaxed);
+        // For each chunk its size, and the last repository that it counted in.
+        let mut chunks: HashMap<[u8; 32], (u64, usize)> = HashMap::new();
+        let mut used_bytes = 0;
+        self.walk_objects(|path, metadata, _: &mut ()| {
+            used_bytes += metadata.len();
+            if let Some(hash) = path.file_name().and_then(|name| to_bytes(name.to_str()?)) {
+                chunks.entry(hash).or_default().0 += metadata.len();
+            }
+        })?;
+
+        let mut sizes = BTreeMap::new();
+        for (number, repo) in (1..).zip(self.repo_names()?) {
+            let mut size = Size::default();
+            for id in self.snapshot_ids(&self.repo_dir(&repo)?)? {
+                let snapshot = match self.get_snapshot(&repo, &id) {
+                    Ok(snapshot) => snapshot,
+                    // Deleted since it was listed.
+                    Err(StoreError::NotFound(_)) => continue,
+                    Err(error) => {
+                        tracing::warn!(%error, "measuring without one snapshot");
+                        continue;
+                    }
+                };
+                for entry in &snapshot.entries {
+                    size.backup_bytes = size.backup_bytes.saturating_add(entry.size);
+                }
+                for hash in snapshot.chunk_hashes().filter_map(to_bytes) {
+                    if let Some((bytes, counted)) = chunks.get_mut(&hash)
+                        && *counted != number
+                    {
+                        *counted = number;
+                        size.used_bytes += *bytes;
+                    }
+                }
+            }
+            sizes.insert(repo, size);
+        }
+        self.history.note_sizes(used_bytes, &sizes);
+        *lock(&self.measured) = Some(today());
         Ok(())
     }
 
@@ -596,6 +674,8 @@ impl Store {
             })?,
         )?;
 
+        self.history.change(today(), |day| day.add_backup(&summary));
+        self.changed.store(true, Ordering::Relaxed);
         Ok(summary)
     }
 
@@ -643,6 +723,7 @@ impl Store {
             }
         }
         let _ = std::fs::remove_file(dir.join("index").join(format!("{id}.json")));
+        self.changed.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -912,6 +993,9 @@ impl Store {
                 }
             }
         }
+        if report.removed_objects > 0 {
+            self.changed.store(true, Ordering::Relaxed);
+        }
         Ok(report)
     }
 
@@ -1008,6 +1092,12 @@ fn read_manifest(path: &Path) -> Result<Snapshot> {
     })?;
     serde_json::from_slice(&bytes)
         .map_err(|source| StoreError::Corrupt { path: path.display().to_string(), source })
+}
+
+/// A chunk's address, in a quarter of the memory.
+fn to_bytes(hash: &str) -> Option<[u8; 32]> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(hash, &mut bytes).is_ok().then_some(bytes)
 }
 
 /// The extension that compressed chunks have in `tmp/`.
@@ -1148,6 +1238,50 @@ mod tests {
         let hash = blake3::hash(b"hello").to_hex().to_string();
         assert!(matches!(store.put_chunk(&hash, b"goodbye"), Err(StoreError::HashMismatch)));
         assert!(!store.has_chunk(&hash));
+    }
+
+    #[test]
+    fn storage_is_measured_for_each_repository() {
+        let (_dir, store) = store();
+        let put = |data: &[u8]| {
+            let hash = blake3::hash(data).to_hex().to_string();
+            store.put_chunk(&hash, data).unwrap();
+            hash
+        };
+        // Too short to be compressed.
+        let (shared, own, unused) = (put(b"shared"), put(b"own"), put(b"unused"));
+        assert!(store.has_chunk(&unused));
+        store.create_snapshot("laptop", snapshot("laptop", vec![shared.clone(), own])).unwrap();
+        for _ in 0..2 {
+            let again = vec![shared.clone(), shared.clone()];
+            store.create_snapshot("desktop", snapshot("desktop", again)).unwrap();
+        }
+        assert!(store.has_changed());
+        store.measure().unwrap();
+        assert!(!store.has_changed());
+
+        let day = store.history().day(today());
+        assert_eq!(day.used_bytes, Some(6 + 3 + 6));
+        // Each file claims to have 3 bytes.
+        let size = |repo: &str| (day.repos[repo].used_bytes, day.repos[repo].backup_bytes);
+        assert_eq!(size("laptop"), (Some(9), Some(3)));
+        assert_eq!(size("desktop"), (Some(6), Some(6)), "chunks count once in a repository");
+    }
+
+    #[test]
+    fn deleted_snapshots_stay_in_the_history() {
+        let (dir, store) = store();
+        let first = store.create_snapshot("laptop", snapshot("laptop", vec![])).unwrap();
+        store.create_snapshot("laptop", snapshot("laptop", vec![])).unwrap();
+        store.delete_snapshot("laptop", &first.id).unwrap();
+        let backups = |store: &Store| store.history().day(today()).repos["laptop"].backups;
+        assert_eq!(backups(&store), 2);
+        drop(store);
+        assert_eq!(backups(&Store::open(dir.path()).unwrap()), 2);
+
+        // A server from before there was a history starts with what it has.
+        std::fs::remove_dir_all(dir.path().join("history")).unwrap();
+        assert_eq!(backups(&Store::open(dir.path()).unwrap()), 1);
     }
 
     #[test]

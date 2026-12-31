@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Graphs under **Overview**: backups and failed jobs each day, new data each day, the storage of each repository, and the storage saved. For the last 7, 30 or 90 days, and for everybody's own machines.
+- Machines tell the server when a job fails, also afterwards if it was away. The web page lists these jobs with the error. This needs the new version on both.
+
 ### Changed
 
 - A push no longer waits for one of GitHub's Macs: the code for the Mac is checked on Linux, and the tests run on a Mac when a release is built.

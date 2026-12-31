@@ -17,6 +17,8 @@
 //! GET    /v1/repos/{repo}/snapshots/{id}   fetch a full manifest
 //! DELETE /v1/repos/{repo}/snapshots/{id}   forget a snapshot (administrators)
 //! GET    /v1/stats                         storage totals (administrators)
+//! GET    /v1/history?days=30               what happened on each day
+//! POST   /v1/repos/{repo}/failures         tell that a job failed
 //! POST   /v1/maintenance/gc                delete unused chunks (administrators)
 //! POST   /v1/session/password              change your own password
 //! GET    /v1/users                         list accounts (signed-in administrators)
@@ -258,6 +260,69 @@ pub struct ServerStats {
     pub objects: u64,
     pub object_bytes: u64,
 }
+
+/// `POST /v1/repos/{repo}/failures`: a job that failed. Only the machine knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureReport {
+    pub job: String,
+    pub error: String,
+    /// It may have failed because the server was away.
+    #[serde(default)]
+    pub seconds_ago: u64,
+}
+
+/// A job that failed on some day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedJob {
+    pub repo: String,
+    pub job: String,
+    /// What went wrong the last time that day, and when.
+    pub error: String,
+    pub at: String,
+    /// How often it was tried that day.
+    pub times: u32,
+}
+
+/// What happened in one repository on one day.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoDay {
+    pub backups: u64,
+    /// How many of these left out something that could not be read.
+    pub incomplete: u64,
+    /// Jobs that failed at least once.
+    pub failed: u64,
+    /// New data, before the server compressed it.
+    pub uploaded_bytes: u64,
+    /// What its chunks took on the server's disk, if that was measured. Chunks
+    /// that several repositories use count in each.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<u64>,
+    /// What all of its backups would take if each was a plain copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HistoryDay {
+    /// By the server's time zone, such as `2026-12-31`.
+    pub date: String,
+    /// What all chunks took on the disk; only administrators get to know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<u64>,
+    pub repos: BTreeMap<String, RepoDay>,
+}
+
+/// `GET /v1/history`: each of the latest days, oldest first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct History {
+    pub days: Vec<HistoryDay>,
+    /// Newest first.
+    pub failures: Vec<FailedJob>,
+}
+
+/// How many days one `GET /v1/history` may ask for.
+pub const MAX_HISTORY_DAYS: u32 = 366;
 
 /// How many chunks one `chunks/missing` may name.
 pub const MAX_ASKED_CHUNKS: usize = 10_000;

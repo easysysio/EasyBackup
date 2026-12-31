@@ -26,8 +26,8 @@ Read this before you rely on EasyBackup for anything you cannot afford to lose.
 
 - **Nothing is managed centrally.** Each machine has its own jobs and schedule, and
   the server cannot start them.
-- **No email.** Late machines are on the web page, and failed jobs in `job list` and
-  the window.
+- **No email.** Late machines and failed jobs are on the web page, and failed jobs also
+  in `job list` and the window.
 - **A machine counts as on time as long as any of its backups arrives,** even if
   another of its jobs fails.
 - **Every run reads every file,** even when nothing changed. It sends only what is

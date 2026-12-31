@@ -172,6 +172,7 @@ function showSignIn(message) {
   state.who = null;
   state.manifest = null;
   state.retention = null;
+  clearHistory();
   byId("who").textContent = "";
   byId("snapshot-detail").hidden = true;
   for (const id of ["stats", "repos-table", "snapshots-table", "entries-table", "clients-table", "users-table", "repo-filter"]) {
@@ -596,11 +597,13 @@ async function loadEverything() {
   renderRetention();
   renderRepos();
   renderRepoFilter();
-  try {
-    await loadSnapshots();
-  } catch (error) {
-    if (error.message === "unauthorized") throw error;
-    problems.push(error.message);
+  for (const load of [loadHistory, loadSnapshots]) {
+    try {
+      await load();
+    } catch (error) {
+      if (error.message === "unauthorized") throw error;
+      problems.push(error.message);
+    }
   }
   if (problems.length > 0) toast([...new Set(problems)].join("; "), true);
 }
@@ -1103,6 +1106,11 @@ byId("run-gc").addEventListener("click", async () => {
   } finally {
     button.disabled = false;
   }
+});
+
+byId("history-days").addEventListener("change", () => {
+  graphs.days = Number(byId("history-days").value);
+  loadHistory().catch((error) => toast(error.message, true));
 });
 
 byId("repo-filter").addEventListener("change", () => {

@@ -452,7 +452,7 @@ or twelve in all. With the generated certificate
 the browser warns that it does not know the server; compare the SHA-256
 fingerprint in its certificate details before continuing.
 
-The page has these tabs: **Overview** (late machines, storage totals, old backups, compression and garbage collection),
+The page has these tabs: **Overview** (late machines, storage totals, graphs, old backups, compression and garbage collection),
 **Repositories** (what is kept of each), **Snapshots** (browse a snapshot's contents, filter it,
 download individual files, forget a snapshot), **Clients** (add and revoke
 machines, and see when each was last heard from), and **Users** (add and remove
@@ -506,6 +506,7 @@ Everything the server owns lives under one directory:
 <data>/repos/<repo>/index/<id>.json            summaries, for fast listings
 <data>/retention.json                          how many backups to keep
 <data>/settings.json                           how to compress
+<data>/history/<date>.json                     what happened that day, for the graphs
 <data>/tmp/                                    new data on its way to the disk
 <data>/server.lock                             keeps a second server out
 <data>/damaged/                                chunks found damaged, set aside
@@ -622,8 +623,8 @@ anything you cannot afford to lose.
 - **Nothing is managed centrally.** Schedules are set on each client. The server
   does not know what a client is supposed to back up: a machine is on time as
   long as any backup arrives from it, even if one of several folders fails.
-- **No email.** Late machines are on the web page, and a failing job shows up in
-  `job list`, the window and the agent's log, for whoever looks.
+- **No email.** Late machines and failed jobs are on the web page, and a failing
+  job also shows up in `job list`, the window and the agent's log, for whoever looks.
 - **No local index.** Every run re-reads and re-hashes every file, so a backup
   of a large tree is I/O-bound even when nothing changed. Unchanged data is not
   uploaded — but it is read.

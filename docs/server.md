@@ -124,6 +124,7 @@ list of files of a very large backup can reach.
 ├── repos/          the snapshots of each machine
 ├── auth/           people and machines, with hashes of their secrets
 ├── tls/            the generated certificate and its private key
+├── history/        a small file for each day, for the graphs
 ├── retention.json  how many backups to keep
 └── settings.json   how to compress
 ```

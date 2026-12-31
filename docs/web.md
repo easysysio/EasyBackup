@@ -11,7 +11,7 @@ A session ends after two hours without use, or twelve in all.
 
 | Tab | What it is for |
 | --- | --- |
-| **Overview** | Late machines, storage totals, old backups, compression |
+| **Overview** | Late machines, statistics, old backups, compression |
 | **Repositories** | What is kept of each machine |
 | **Snapshots** | Browse a backup, filter it, download files, delete it |
 | **Clients** | Add and revoke machines, and see when each last backed up |
@@ -36,6 +36,35 @@ The server goes by when it received a backup, so a wrong clock on a machine hide
 nothing.
 
 ![The Clients tab, with the owner, last backup and late setting of each machine](assets/screenshots/clients.jpg)
+
+## Statistics
+
+**Overview** has graphs of the last 7, 30 or 90 days. Administrators see all
+machines, and everybody else their own.
+
+| Graph | What it shows |
+| --- | --- |
+| **Backups each day** | How many finished, and how many jobs failed |
+| **New data each day** | What machines sent because the server did not have it |
+| **Storage of each repository** | What its backups take on the server's disk |
+| **Storage saved** | That space, next to what the backups would take as full copies |
+
+![The graphs of the last 30 days on the Overview tab](assets/screenshots/statistics.jpg)
+
+Point at a day to see its numbers, or open **Show the numbers** below a graph.
+Under the graphs is a list of the jobs that failed, with the error.
+
+- **A failed job counts once a day,** however often it was tried, and even if it
+  worked later.
+- **Failures come from the machines,** so only those with version 0.1.5 or later
+  report them. If the server cannot be reached, they are sent once a later job gets
+  through. A machine that is switched off reports nothing; it shows up as
+  [late](#late-backups).
+- **Storage is measured in the background,** a few minutes after a backup, or less
+  often on a server with very many files.
+- **Shared data counts in each repository** that uses it, so the repositories can add
+  up to more than the disk holds.
+- **Deleted backups stay in the graphs** of the days they were made on.
 
 ## Old backups
 

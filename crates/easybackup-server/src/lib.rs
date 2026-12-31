@@ -4,6 +4,7 @@
 pub mod api;
 pub mod auth;
 pub mod credentials;
+pub mod history;
 mod refusal;
 pub mod retention;
 pub mod serve;

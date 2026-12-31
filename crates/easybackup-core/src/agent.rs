@@ -22,6 +22,7 @@ use crate::backup::{self, BackupOptions, BackupOutcome, Progress};
 use crate::config::{BackupJob, ClientConfig};
 use crate::error::{Error, IoContext, Result};
 use crate::pattern::PatternSet;
+use crate::protocol::FailureReport;
 use crate::schedule::Schedule;
 use crate::util::format_bytes;
 
@@ -34,6 +35,11 @@ const LAST_RETRY_MINUTES: i64 = 60;
 
 /// The log is started afresh past this size, keeping one older file.
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+/// How many failures to keep for a server that is away.
+const MAX_UNREPORTED: usize = 50;
+/// The server does not take more of an error than this either.
+const MAX_ERROR_CHARS: usize = 500;
 
 /// Where one client's config, state, locks and log live.
 #[derive(Debug, Clone)]
@@ -88,6 +94,16 @@ pub struct JobStatus {
 #[serde(default)]
 pub struct State {
     jobs: BTreeMap<String, JobStatus>,
+    /// Failures that the server has not heard of, oldest first.
+    unreported: Vec<Failure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Failure {
+    repo: String,
+    job: String,
+    at: Timestamp,
+    error: String,
 }
 
 impl State {
@@ -190,15 +206,54 @@ pub fn run_job(
         Err(error) => {
             status.last_error = Some(error.to_string());
             status.failures = status.failures.saturating_add(1);
+            if let Ok(repo) = config.resolve_repo(job.repo.as_deref()) {
+                let error = error.to_string().chars().take(MAX_ERROR_CHARS).collect();
+                let (job, at) = (job.name.clone(), Timestamp::now());
+                state.unreported.push(Failure { repo, job, at, error });
+                let excess = state.unreported.len().saturating_sub(MAX_UNREPORTED);
+                state.unreported.drain(..excess);
+            }
         }
     }
     state.jobs.insert(job.name.clone(), status);
     // Forget jobs that no longer exist while the lock is held.
     state.jobs.retain(|name, _| config.job(name).is_ok());
-    match state.save(files) {
+    let saved = state.save(files);
+    // It would only take longer to find out again that the server is away.
+    let away = matches!(result, Err(Error::Transport(_)));
+    if saved.is_ok() && !away && report_failures(&config, &mut state.unreported) {
+        // At worst, the server hears of them twice.
+        let _ = state.save(files);
+    }
+    match saved {
         Err(error) if result.is_ok() => Err(error),
         _ => result,
     }
+}
+
+/// Tells the server about failures, for its web page. True if any were taken off
+/// the list.
+fn report_failures(config: &ClientConfig, unreported: &mut Vec<Failure>) -> bool {
+    if unreported.is_empty() {
+        return false;
+    }
+    let Ok(client) = config.client() else { return false };
+    let before = unreported.len();
+    while let Some(failure) = unreported.first() {
+        let ago = Timestamp::now().duration_since(failure.at).as_secs();
+        let report = FailureReport {
+            job: failure.job.clone(),
+            error: failure.error.clone(),
+            seconds_ago: u64::try_from(ago).unwrap_or_default(),
+        };
+        match client.report_failure(&failure.repo, &report) {
+            Err(Error::UntrustedServer { .. }) => break,
+            Err(error) if error.is_transient() => break,
+            // Also if the server refuses: an older one does not know what this is.
+            _ => unreported.remove(0),
+        };
+    }
+    unreported.len() < before
 }
 
 fn execute(

@@ -15,7 +15,9 @@ use easybackup_core::chunker::ChunkConfig;
 use easybackup_core::client::{Client, Trust};
 use easybackup_core::config::{BackupJob, ClientConfig};
 use easybackup_core::pattern::PatternSet;
-use easybackup_core::protocol::{IdentityKind, NewClientResponse, RegisterRequest};
+use easybackup_core::protocol::{
+    FailureReport, History, IdentityKind, NewClientResponse, RegisterRequest,
+};
 use easybackup_core::restore::{self, RestoreOptions};
 use easybackup_server::api::{self, AppState};
 use easybackup_server::auth::Auth;
@@ -576,6 +578,7 @@ fn the_web_interface_is_served_from_the_binary() {
     assert!(body.contains("/app.js"), "the page should load its script");
 
     assert_eq!(server.raw("/app.js", None).status(), 200);
+    assert_eq!(server.raw("/charts.js", None).status(), 200);
     assert_eq!(server.raw("/styles.css", None).status(), 200);
 }
 
@@ -1113,6 +1116,52 @@ fn a_machine_registers_with_a_password_and_keeps_a_token() {
 }
 
 #[test]
+fn the_server_hears_of_failed_jobs() {
+    let server = TestServer::start();
+    let source = make_source();
+    let disk = source.path().join("usb-disk");
+    let manual = || "manual".parse().unwrap();
+    let mut unplugged = BackupJob::new("unplugged", &disk, manual());
+    unplugged.repo = Some("elsewhere".into());
+    let jobs = vec![unplugged, BackupJob::new("fine", source.path(), manual())];
+    let (_home, files) = client_machine(&server, jobs);
+    let move_server = |address: String| {
+        let mut config = ClientConfig::stored_at(&files.config).unwrap();
+        config.server = Some(address);
+        config.save_to(&files.config).unwrap();
+    };
+    move_server(format!("http://{}", server.address));
+    let run = |job: &str| agent::run_job(&files, job, &mut |_| {});
+    let history = || -> History {
+        server.raw("/v1/history?days=2", Some(TOKEN)).body_mut().read_json().unwrap()
+    };
+
+    run("unplugged").unwrap_err();
+    run("unplugged").unwrap_err();
+    run("fine").unwrap();
+    let History { days, failures } = history();
+    assert_eq!((days.len(), failures.len()), (2, 1));
+    assert_eq!((failures[0].repo.as_str(), failures[0].times), ("elsewhere", 2));
+    assert!(failures[0].error.contains("usb-disk"), "{}", failures[0].error);
+    assert_eq!((days[1].repos["laptop"].backups, days[1].repos["elsewhere"].failed), (1, 1));
+    assert!(days[1].repos["laptop"].uploaded_bytes > 0);
+
+    // The server is away, so the machine keeps it for later, and only once.
+    move_server("http://127.0.0.1:1".into());
+    run("unplugged").unwrap_err();
+    assert_eq!(history().failures[0].times, 2);
+    move_server(format!("http://{}", server.address));
+    run("fine").unwrap();
+    run("fine").unwrap();
+    assert_eq!(history().failures[0].times, 3);
+
+    for days in ["0", "367", "-1", "many"] {
+        assert_eq!(server.raw(&format!("/v1/history?days={days}"), Some(TOKEN)).status(), 400);
+    }
+    assert_eq!(server.raw("/v1/history", None).status(), 401);
+}
+
+#[test]
 fn people_register_machines_and_see_only_their_own() {
     const PASSWORD: &str = "correct horse battery";
     let server = TestServer::start();
@@ -1186,6 +1235,31 @@ fn people_register_machines_and_see_only_their_own() {
         assert_eq!(names("/v1/repos", "name", cookie), repos);
         assert_eq!(names("/v1/snapshots", "repo", cookie), repos);
     }
+
+    // Nor do the graphs tell what others do.
+    let report = FailureReport { job: "docs".into(), error: "secret".into(), seconds_ago: 0 };
+    server.client().report_failure("annas", &report).unwrap();
+    server
+        .auth
+        .credentials
+        .add_client("spare", "spare", Some("bob"))
+        .map(|(_, token)| {
+            let spare = server.client_with_token(Some(&token));
+            assert_eq!(status_of(spare.report_failure("annas", &report)), 403);
+            spare.report_failure("spare", &report).unwrap();
+        })
+        .unwrap();
+    for (cookie, repos, failures) in [
+        (&admin, vec!["annas", "bobs", "old", "spare", "web1"], 2),
+        (&anna, vec!["annas"], 1),
+        (&bob, vec!["bobs", "spare"], 1),
+    ] {
+        let history: History =
+            send("GET", "/v1/history?days=1", cookie).body_mut().read_json().unwrap();
+        assert_eq!(history.days[0].repos.keys().collect::<Vec<_>>(), repos);
+        assert_eq!(history.failures.len(), failures);
+    }
+    server.auth.credentials.remove_client("spare").unwrap();
 
     // Knowing the exact address does not help either.
     let snapshot = format!("/v1/repos/annas/snapshots/{}", ids["annas"]);
